@@ -1,0 +1,449 @@
+#!/usr/bin/env node
+/**
+ * Generate Laporan Mingguan KP PDF
+ * Uses Claude CLI for report generation (no API key needed — reads ~/.claude/.credentials.json)
+ */
+
+const https  = require('https');
+const fs     = require('fs');
+const path   = require('path');
+const { chromium } = require('playwright-core');
+const { spawnSync } = require('child_process');
+const cfg    = require('./config');
+const { sendDocument } = require('./telegram');
+
+// ── Config ────────────────────────────────────────────────────────────────────
+const GITLAB_URL   = cfg.GITLAB_URL;
+const GITLAB_TOKEN = cfg.GITLAB_TOKEN;
+const CHROMIUM     = cfg.CHROMIUM;
+const DIR          = path.dirname(process.argv[1]);
+const LOGO_B64     = fs.readFileSync(path.join(DIR, 'pens-logo.png')).toString('base64');
+
+const STUDENT  = cfg.STUDENT;
+const KP_START = cfg.KP_START;
+
+// ── Project Knowledge ─────────────────────────────────────────────────────────
+let PROJECT_KNOWLEDGE = '';
+const pkPath = path.join(DIR, 'project-knowledge.md');
+if (fs.existsSync(pkPath)) PROJECT_KNOWLEDGE = fs.readFileSync(pkPath, 'utf8');
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+function fetchJSON(url, headers = {}) {
+  return new Promise((resolve, reject) => {
+    https.get(url, { headers }, res => {
+      let d = ''; res.on('data', c => d += c);
+      res.on('end', () => { try { resolve(JSON.parse(d)); } catch(e) { reject(e); } });
+      res.on('error', reject);
+    }).on('error', reject);
+  });
+}
+
+function getWeekBounds() {
+  if (process.env.MINGGU_OVERRIDE) {
+    const m = parseInt(process.env.MINGGU_OVERRIDE, 10);
+    const monday = new Date(KP_START.getTime() + (m - 1) * 7 * 86400000);
+    monday.setHours(0, 0, 0, 0);
+    const friday = new Date(monday);
+    friday.setDate(monday.getDate() + 4);
+    friday.setHours(23, 59, 59, 999);
+    return { monday, friday };
+  }
+  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
+  const day = now.getDay();
+  const monday = new Date(now);
+  monday.setDate(now.getDate() - (day === 0 ? 6 : day - 1));
+  monday.setHours(0, 0, 0, 0);
+  const friday = new Date(monday);
+  friday.setDate(monday.getDate() + 4);
+  friday.setHours(23, 59, 59, 999);
+  return { monday, friday };
+}
+
+function getMinggu() {
+  if (process.env.MINGGU_OVERRIDE) return parseInt(process.env.MINGGU_OVERRIDE, 10);
+  const { monday } = getWeekBounds();
+  const diff = monday - KP_START;
+  return Math.min(Math.floor(diff / (7 * 86400000)) + 1, 24);
+}
+
+function fmtDate(d) {
+  return d.toLocaleDateString('id-ID', {
+    day: 'numeric', month: 'long', year: 'numeric', timeZone: 'Asia/Jakarta',
+  });
+}
+
+// ── Syntax highlight (safe: keyword-only after HTML escape) ───────────────────
+function hl(raw) {
+  const e = raw.replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+  return e
+    .replace(/\b(const|let|var|function|async|await|return|if|else|for|of|in|new|interface|type|class|extends|implements|import|export|from|default|public|private|protected|static|readonly|void|true|false|null|undefined|throw|try|catch|switch|case|break|continue|enum|string|number|boolean|object)\b/g,
+      '<span class="kw">$1</span>')
+    .replace(/(\/\/[^\n]*)/g, '<span class="cmt">$1</span>');
+}
+
+// ── Claude CLI ────────────────────────────────────────────────────────────────
+function callClaude(prompt) {
+  const bin = cfg.CLAUDE_BIN;
+  const res = spawnSync(bin, [
+    '--print', '--model', 'claude-sonnet-4-6',
+    '--output-format', 'json', '--no-session-persistence',
+    prompt,
+  ], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 180000 });
+
+  if (res.status !== 0) throw new Error(res.stderr || 'Claude CLI failed');
+  const envelope = JSON.parse(res.stdout);
+  if (envelope.is_error) throw new Error(envelope.result || 'Claude error');
+  const raw = envelope.result.replace(/^```(?:json)?\n?/m, '').replace(/\n?```$/m, '').trim();
+  return JSON.parse(raw);
+}
+
+// ── GitLab ────────────────────────────────────────────────────────────────────
+async function getWeekCommits() {
+  const { monday, friday } = getWeekBounds();
+  const events = await fetchJSON(
+    `${GITLAB_URL}/api/v4/events?action=pushed&per_page=100`,
+    { 'PRIVATE-TOKEN': GITLAB_TOKEN }
+  );
+  if (!Array.isArray(events)) return [];
+
+  const weekEvents = events.filter(e => {
+    const d = new Date(e.created_at);
+    return d >= monday && d <= friday;
+  });
+
+  const seen = new Set();
+  const commits = [];
+  const cache = {};
+
+  for (const ev of weekEvents) {
+    const title = (ev.push_data || {}).commit_title;
+    if (!title || seen.has(title)) continue;
+    seen.add(title);
+    if (!cache[ev.project_id]) {
+      try {
+        const p = await fetchJSON(`${GITLAB_URL}/api/v4/projects/${ev.project_id}`, { 'PRIVATE-TOKEN': GITLAB_TOKEN });
+        cache[ev.project_id] = p.name || `project-${ev.project_id}`;
+      } catch { cache[ev.project_id] = `project-${ev.project_id}`; }
+    }
+    commits.push({ project: cache[ev.project_id], message: title });
+  }
+  return commits;
+}
+
+// ── Report generation via Claude ──────────────────────────────────────────────
+async function generateReport(commits, minggu, monday, friday) {
+  const commitList = commits.length > 0
+    ? commits.map(c => `- [${c.project}] ${c.message}`).join('\n')
+    : '(tidak ada commit tercatat minggu ini)';
+
+  const prompt = `Kamu adalah asisten yang membantu mahasiswa KP menulis laporan mingguan formal dan teknis dalam bahasa Indonesia.
+
+## Pengetahuan Proyek
+${PROJECT_KNOWLEDGE}
+
+## Contoh Kode Nyata dari Repositori
+\`\`\`typescript
+// SEBELUM refactor — field boolean disimpan sebagai enum string
+pre_accredited_required: z.enum(['yes', 'no']).or(z.literal('')),
+request_published_proposal: z.enum(['yes', 'no'], 'Required')
+  .or(z.literal('')).refine((val) => val !== '', { message: 'Required' }),
+
+// SESUDAH refactor — tipe boolean native Zod
+pre_accredited_required: z.boolean().nullable(),
+request_published_proposal: z.boolean().nullable()
+  .refine((val) => val !== null, { message: 'Request for proposal is required' }),
+
+// Penambahan status Forthcoming
+const boolYesNo = (v: unknown): string => {
+  if (v === true  || v === 'yes') return 'Yes'
+  if (v === false || v === 'no')  return 'No'
+  if (v === 'forthcoming')        return 'Forthcoming'
+  return ''
+}
+\`\`\`
+
+## Data Minggu Ke-${minggu}
+- Nama: ${STUDENT.nama} | PT: ${STUDENT.pt}
+- Periode: ${fmtDate(monday)} – ${fmtDate(friday)}
+
+## Commit Git Minggu Ini (${commits.length} commits)
+${commitList}
+
+## INSTRUKSI — kembalikan HANYA JSON valid, tanpa teks lain, tanpa markdown fence
+
+JSON schema yang WAJIB diikuti:
+{
+  "ringkasan": "3-4 kalimat ringkasan eksekutif dengan detail teknis spesifik",
+  "latarBelakang": {
+    "paragraf1": "Konteks teknis dan bisnis mengapa pekerjaan ini diperlukan (3 kalimat)",
+    "paragraf2": "Kondisi sistem sebelumnya dan masalah konkret yang mendorong perubahan (3 kalimat)"
+  },
+  "tabelPerbandingan": [
+    { "aspek": "Aspek teknis", "sebelum": "Kondisi sebelum", "sesudah": "Kondisi sesudah" }
+  ],
+  "sections": [
+    {
+      "judul": "Judul teknis pekerjaan",
+      "isi": "Paragraf 1 teknis.\\n\\nParagraf 2 teknis dengan detail implementasi.",
+      "cuplikanKode": {
+        "judul": "Nama cuplikan kode",
+        "listingCaption": "src/database/tables/instruments.ts",
+        "kode": "// kode TypeScript 8-15 baris yang REALISTIS dan RELEVAN",
+        "penjelasan": "2-3 kalimat menjelaskan apa yang dilakukan kode ini dan dampaknya"
+      }
+    }
+  ],
+  "arsitekturDiagram": null,
+  "arsitekturDiagramCaption": null,
+  "hasilDampak": ["dampak spesifik menyebut nama modul 1", "dampak 2", "dampak 3", "dampak 4"],
+  "penutup": "Paragraf 1 penutup.\\n\\nParagraf 2 yang menghubungkan ke tujuan KP."
+}
+
+## ATURAN KERAS yang TIDAK BOLEH DILANGGAR:
+1. sections: buat TEPAT 3 section dengan tema yang berbeda berdasarkan kelompok commit
+2. cuplikanKode: WAJIB ada di section ke-1 DAN section ke-2. Section ke-3 boleh null
+3. Kode di cuplikanKode harus REALISTIS — gunakan TypeScript, sesuai konteks proyek (Zod schema, Drizzle ORM, React Router, atau konstanta). Bisa mengacu contoh kode di atas
+4. tabelPerbandingan: TEPAT 3 baris
+5. hasilDampak: TEPAT 4 bullet, sebutkan nama modul spesifik (Questionnaire, Window, Public, Application, dll)
+6. penutup: 2 paragraf dipisah dengan \\n\\n
+7. Bahasa Indonesia formal dan teknis — jangan menyebut hash commit atau nama branch`;
+
+  return callClaude(prompt);
+}
+
+// ── HTML builder ──────────────────────────────────────────────────────────────
+function buildHTML(report, minggu, monday, friday, hasMermaid) {
+  const today = new Date();
+
+  const tableRows = (report.tabelPerbandingan || []).map(r => `
+    <tr><td>${r.aspek}</td><td>${r.sebelum}</td><td>${r.sesudah}</td></tr>`).join('');
+
+  let secNum = 2;
+  const sectionsHTML = (report.sections || []).map(s => {
+    const n = secNum++;
+    const paras = s.isi.split(/\n\n+/).filter(p => p.trim()).map(p => `<p>${p.trim()}</p>`).join('');
+    let code = '';
+    if (s.cuplikanKode) {
+      const c = s.cuplikanKode;
+      code = `
+      <div class="code-section">
+        <p class="code-hdr"><strong>Cuplikan kode ${n - 1} &mdash; ${c.judul}</strong></p>
+        <p class="code-caption">Listing ${n - 1}: ${c.listingCaption || ''}</p>
+        <pre class="code-block">${hl(c.kode)}</pre>
+        <p class="code-note">${c.penjelasan}</p>
+      </div>`;
+    }
+    return `<h2>${n}&nbsp;&nbsp;${s.judul}</h2>\n${paras}\n${code}`;
+  }).join('\n');
+
+  const mermaidBlock = hasMermaid ? `
+    <h2>${secNum++}&nbsp;&nbsp;Arsitektur Sistem</h2>
+    <div class="mermaid-wrap"><div class="mermaid">${report.arsitekturDiagram}</div></div>
+    <p class="fig-cap">Figure 1: ${report.arsitekturDiagramCaption || 'Alur sistem'}</p>` : '';
+
+  const hasilHTML = `
+    <h2>${secNum++}&nbsp;&nbsp;Hasil dan Dampak</h2>
+    <ul>${(report.hasilDampak || []).map(i => `<li>${i}</li>`).join('')}</ul>`;
+
+  const penutupParas = (report.penutup || '')
+    .split(/\n\n+/).filter(p => p.trim()).map(p => `<p>${p.trim()}</p>`).join('');
+  const penutupHTML = `<h2>${secNum++}&nbsp;&nbsp;Penutup</h2>\n${penutupParas}`;
+
+  const mermaidScript = hasMermaid
+    ? `<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+       <script>mermaid.initialize({startOnLoad:true,theme:'neutral',flowchart:{htmlLabels:false}});</script>`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="id">
+<head><meta charset="UTF-8">${mermaidScript}
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{font-family:'DejaVu Serif',Georgia,'Times New Roman',serif;font-size:11pt;color:#000;}
+
+/* ── Cover (full-bleed, self-contained) ── */
+.cover{
+  width:21cm;height:29.7cm;
+  display:flex;flex-direction:column;align-items:center;justify-content:space-between;
+  padding:2cm 3cm;page-break-after:always;text-align:center;
+}
+.cover>*{width:100%;text-align:center;}
+.cover-top h1{font-size:20pt;font-weight:bold;margin-bottom:4pt;}
+.cover-top h2{font-size:14pt;font-weight:bold;margin-bottom:2pt;}
+.cover-top .minggu{font-size:12pt;}
+.cover-logo img{width:7cm;}
+.cover-info .dosen{margin-bottom:1.2cm;}
+.cover-info .dosen p{font-size:11pt;}
+.cover-info table{font-size:11pt;border-collapse:collapse;margin:.4em auto 0;display:inline-table;}
+.cover-info td{padding:2pt 0;vertical-align:top;}
+.cover-info td:first-child{text-align:left;min-width:4.5em;white-space:nowrap;}
+.cover-info td:nth-child(2){text-align:center;padding:0 .4em;}
+.cover-info td:last-child{text-align:left;}
+.cover-bottom p{font-size:11pt;}
+.cover-bottom p:last-child{font-weight:bold;font-size:12pt;}
+.cover p{text-align:center!important;text-indent:0!important;}
+
+/* ── Content (margins handled by @page) ── */
+.content{font-size:11pt;line-height:1.6;}
+.content-title{text-align:center;margin-bottom:2em;}
+.content-title h1{font-size:14pt;font-weight:normal;margin-bottom:.2em;}
+.content-title .author{margin:.5em 0 .2em;}
+.content-title .compiled{font-size:10pt;}
+h2{font-size:12pt;font-weight:bold;margin-top:2em;margin-bottom:.7em;}
+p{text-align:justify;text-indent:1.5em;margin-bottom:.6em;}
+
+/* ── Comparison table ── */
+.table-wrap{margin:1.2em 0 1.8em;}
+table.cmp{width:100%;border-collapse:collapse;font-size:10pt;}
+table.cmp th{background:#2c4a8c;color:#fff;padding:6pt 8pt;text-align:left;font-weight:bold;border:1px solid #2c4a8c;}
+table.cmp td{padding:5pt 8pt;border:1px solid #ccc;vertical-align:top;line-height:1.4;text-indent:0;}
+table.cmp tr:nth-child(even) td{background:#f5f7fc;}
+.tbl-cap{text-align:center;font-size:10pt;font-style:italic;margin-top:6pt;}
+
+/* ── Code ── */
+.code-section{margin:1em 0 1.4em;}
+p.code-hdr{text-indent:0;font-size:10.5pt;margin-bottom:.3em;}
+p.code-caption{text-indent:0;font-size:9.5pt;font-style:italic;text-align:center;margin-bottom:.3em;color:#444;}
+pre.code-block{
+  background:#f4f4f4;border-left:3px solid #2c4a8c;
+  font-family:'DejaVu Sans Mono','Courier New',monospace;font-size:9pt;
+  padding:.8em 1em;white-space:pre-wrap;word-break:break-word;
+  line-height:1.55;margin-bottom:.5em;border-radius:0 3px 3px 0;
+}
+.kw{color:#0000cd;}.cmt{color:#267f99;font-style:italic;}
+p.code-note{text-indent:0;font-size:10.5pt;color:#333;margin-top:.3em;}
+
+/* ── Mermaid ── */
+.mermaid-wrap{display:flex;justify-content:center;margin:1em 0;}
+.mermaid{max-width:13cm;}.mermaid svg{max-width:100%;height:auto;}
+p.fig-cap{text-indent:0;text-align:center;font-size:10pt;font-style:italic;margin-bottom:1.2em;}
+
+/* ── Lists ── */
+ul{list-style:disc;padding-left:1.8em;margin:.5em 0 1em;}
+ul li{margin-bottom:.4em;line-height:1.5;}
+
+/* ── Print / @page ── */
+@media print{
+  @page{size:A4;margin:2.54cm;}
+  @page :first{margin:0;}
+  .cover{page-break-after:always;}
+  pre.code-block{break-inside:avoid;}
+  h2{break-after:avoid;}
+}
+</style></head>
+<body>
+
+<!-- Cover -->
+<div class="cover">
+  <div class="cover-top">
+    <h1>Laporan Mingguan KP</h1>
+    <h2>${STUDENT.pt.toUpperCase()}</h2>
+    <div class="minggu">Minggu ${minggu}</div>
+  </div>
+  <div class="cover-logo"><img src="data:image/png;base64,${LOGO_B64}" alt="PENS"></div>
+  <div class="cover-info">
+    <div class="dosen"><p>Dosen Pembimbing:</p><p>${STUDENT.dosen}</p></div>
+    <p style="margin-bottom:.5em;">Dikerjakan oleh</p>
+    <table>
+      <tr><td>Nama</td><td>:</td><td>${STUDENT.nama}</td></tr>
+      <tr><td>NRP</td><td>:</td><td>${STUDENT.nrp}</td></tr>
+      <tr><td>Kelas</td><td>:</td><td>${STUDENT.kelas}</td></tr>
+    </table>
+  </div>
+  <div class="cover-bottom">
+    <p>D4 TEKNIK INFORMATIKA</p>
+    <p>POLITEKNIK ELEKTRONIKA NEGERI SURABAYA</p>
+  </div>
+</div>
+
+<!-- Content -->
+<div class="content">
+  <div class="content-title">
+    <h1>Laporan Mingguan Kerja Praktek</h1>
+    <h1>${fmtDate(monday)} &ndash; ${fmtDate(friday)}</h1>
+    <div class="author">Rafi</div>
+    <div class="compiled">Disusun pada ${fmtDate(today)}</div>
+  </div>
+
+  <h2>Ringkasan</h2>
+  <p>${report.ringkasan}</p>
+
+  <h2>1&nbsp;&nbsp;Latar Belakang Teknis</h2>
+  <p>${report.latarBelakang.paragraf1}</p>
+  <p>${report.latarBelakang.paragraf2}</p>
+
+  <div class="table-wrap">
+    <table class="cmp">
+      <thead><tr>
+        <th width="22%">Aspek</th>
+        <th width="39%">Sebelum Perbaikan</th>
+        <th width="39%">Setelah Perbaikan</th>
+      </tr></thead>
+      <tbody>${tableRows}</tbody>
+    </table>
+    <p class="tbl-cap">Tabel 1: Perbandingan kondisi sebelum dan sesudah penyempurnaan</p>
+  </div>
+
+  ${sectionsHTML}
+  ${mermaidBlock}
+  ${hasilHTML}
+  ${penutupHTML}
+</div>
+</body></html>`;
+}
+
+// ── PDF ───────────────────────────────────────────────────────────────────────
+async function generatePDF(html, minggu, hasMermaid) {
+  const browser = await chromium.launch({
+    executablePath: CHROMIUM,
+    headless: true,
+    args: ['--no-sandbox', '--disable-setuid-sandbox'],
+  });
+  const page = await browser.newPage();
+  await page.setContent(html, { waitUntil: hasMermaid ? 'networkidle' : 'domcontentloaded' });
+
+  if (hasMermaid) {
+    await page.waitForFunction(
+      () => document.querySelectorAll('.mermaid svg').length > 0,
+      { timeout: 10000 }
+    ).catch(() => {});
+    await page.waitForTimeout(500);
+  }
+
+  const filename = `${STUDENT.nrp}_${STUDENT.nama}_KP ${minggu}.pdf`;
+  const outPath  = path.join(DIR, filename);
+  await page.pdf({
+    path: outPath, format: 'A4', printBackground: true,
+    margin: { top: '0', right: '0', bottom: '0', left: '0' },
+  });
+  await browser.close();
+  return outPath;
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+async function main() {
+  const minggu = getMinggu();
+  const { monday, friday } = getWeekBounds();
+  process.stderr.write(`Laporan minggu ${minggu}: ${fmtDate(monday)} – ${fmtDate(friday)}\n`);
+
+  const commits = await getWeekCommits();
+  process.stderr.write(`Commits: ${commits.length}\n`);
+
+  process.stderr.write('Calling Claude...\n');
+  const report   = await generateReport(commits, minggu, monday, friday);
+  const hasMermaid = !!(report.arsitekturDiagram &&
+    typeof report.arsitekturDiagram === 'string' &&
+    report.arsitekturDiagram.trim().length > 15);
+  process.stderr.write(`Sections: ${(report.sections||[]).length} | Code snippets: ${(report.sections||[]).filter(s=>s.cuplikanKode).length} | Mermaid: ${hasMermaid}\n`);
+
+  const html    = buildHTML(report, minggu, monday, friday, hasMermaid);
+  const pdfPath = await generatePDF(html, minggu, hasMermaid);
+
+  process.stdout.write(pdfPath);
+  await sendDocument(pdfPath, `\u{1F4C4} Laporan Mingguan KP \u2014 Minggu ${minggu}`).catch(() => {});
+}
+
+main().catch(err => {
+  process.stderr.write('generate-laporan error: ' + err.message + '\n');
+  process.exit(1);
+});

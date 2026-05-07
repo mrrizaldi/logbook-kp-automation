@@ -1,0 +1,7 @@
+.env
+node_modules/
+*.pdf
+logbook-*.png
+logbook-error-*.png
+project-knowledge.md
+STANDING_ORDER.md
