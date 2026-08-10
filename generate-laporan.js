@@ -1,69 +1,77 @@
 #!/usr/bin/env node
 /**
- * Generate Laporan Mingguan KP PDF
- * Uses Codex CLI (gpt-5.5) for report generation via ChatGPT auth
+ * generate-laporan.js — Laporan Mingguan KP sebagai PDF.
+ *
+ * Commit: github-commits.js (semua branch, Senin 00:00 – Jumat 23:59 WIB).
+ * LLM   : Sumopod lewat llm.js.
+ *
+ * Model laporan sengaja BEDA dari kegiatan harian: ringkasan + 2 paragraf latar
+ * belakang + tabel 3 baris + 3 section @2 paragraf + 2 cuplikan TypeScript +
+ * 4 bullet + 2 paragraf penutup ≈ 3.000-4.500 token sebelum overhead escaping
+ * JSON. Plafon MiniMax 8192 terlalu tipis begitu token reasoning ikut dipotong;
+ * gagalnya berupa JSON terpotong di tengah dan laporan tidak terbit.
+ *
+ * sanitize.js TIDAK dipakai di sini. Pembuangan tanda baca itu milik field
+ * kegiatan di form MIS; laporan adalah PDF terpisah yang justru butuh tanda baca.
  */
 
-const https  = require('https');
 const fs     = require('fs');
 const path   = require('path');
 const { chromium } = require('playwright-core');
-const { spawnSync } = require('child_process');
 const cfg    = require('./config');
+const { askJson } = require('./llm');
+const { collect, assertConfigured } = require('./github-commits');
 const { sendDocument, sendAlert } = require('./telegram');
 
-// ── Config ────────────────────────────────────────────────────────────────────
-const GITLAB_URL   = cfg.GITLAB_URL;
-const GITLAB_TOKEN = cfg.GITLAB_TOKEN;
-const CHROMIUM     = cfg.CHROMIUM;
-const DIR          = path.dirname(process.argv[1]);
-const LOGO_B64     = fs.readFileSync(path.join(DIR, 'pens-logo.png')).toString('base64');
+// ── Config ────────────────────────────────────────────────────────────────
+const MODEL_LAPORAN = 'deepseek-v4-flash';
+const MAX_TOKENS    = 16000;
+const CHROMIUM      = cfg.CHROMIUM;
+const DIR           = __dirname;
+const LOGO_B64      = fs.readFileSync(path.join(DIR, 'pens-logo.png')).toString('base64');
 
 const STUDENT  = cfg.STUDENT;
 const KP_START = cfg.KP_START;
+// Periode 3 Agustus - 23 Oktober 2026 berjalan 12 minggu. Periode lalu 24.
+const MINGGU_MAX = Number(process.env.KP_MINGGU_MAX || 12);
 
-// ── Project Knowledge ─────────────────────────────────────────────────────────
+// ── Project Knowledge ──────────────────────────────────────────────────
 let PROJECT_KNOWLEDGE = '';
 const pkPath = path.join(DIR, 'project-knowledge.md');
 if (fs.existsSync(pkPath)) PROJECT_KNOWLEDGE = fs.readFileSync(pkPath, 'utf8');
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
-function fetchJSON(url, headers = {}) {
-  return new Promise((resolve, reject) => {
-    https.get(url, { headers }, res => {
-      let d = ''; res.on('data', c => d += c);
-      res.on('end', () => { try { resolve(JSON.parse(d)); } catch(e) { reject(e); } });
-      res.on('error', reject);
-    }).on('error', reject);
-  });
-}
+// Semua tanggal dihitung sebagai tanggal sipil (Date pada UTC tengah malam)
+// lalu ditampilkan di Asia/Jakarta. Mencampur Date waktu-lokal dengan
+// toLocaleString adalah sumber bug geser-satu-hari yang sudah pernah kena.
+const ymd     = d => d.toISOString().slice(0, 10);
+const civil   = str => { const [y, m, d] = str.split('-').map(Number);
+                         return new Date(Date.UTC(y, m - 1, d)); };
+const addDays = (d, n) => new Date(d.getTime() + n * 86400000);
+const todayJakarta = () => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+
+const KP_START_YMD = KP_START.toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
+const mondayOf = d => addDays(d, -((d.getUTCDay() + 6) % 7));
 
 function getWeekBounds() {
-  if (process.env.MINGGU_OVERRIDE) {
-    const m = parseInt(process.env.MINGGU_OVERRIDE, 10);
-    const monday = new Date(KP_START.getTime() + (m - 1) * 7 * 86400000);
-    monday.setHours(0, 0, 0, 0);
-    const friday = new Date(monday);
-    friday.setDate(monday.getDate() + 4);
-    friday.setHours(23, 59, 59, 999);
-    return { monday, friday };
-  }
-  const now = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Jakarta' }));
-  const day = now.getDay();
-  const monday = new Date(now);
-  monday.setDate(now.getDate() - (day === 0 ? 6 : day - 1));
-  monday.setHours(0, 0, 0, 0);
-  const friday = new Date(monday);
-  friday.setDate(monday.getDate() + 4);
-  friday.setHours(23, 59, 59, 999);
-  return { monday, friday };
+  const monday = process.env.MINGGU_OVERRIDE
+    ? addDays(mondayOf(civil(KP_START_YMD)), (parseInt(process.env.MINGGU_OVERRIDE, 10) - 1) * 7)
+    : mondayOf(civil(todayJakarta()));
+  return { monday, friday: addDays(monday, 4) };
 }
 
 function getMinggu() {
   if (process.env.MINGGU_OVERRIDE) return parseInt(process.env.MINGGU_OVERRIDE, 10);
-  const { monday } = getWeekBounds();
-  const diff = monday - KP_START;
-  return Math.min(Math.floor(diff / (7 * 86400000)) + 1, 24);
+  const n = Math.floor((getWeekBounds().monday - mondayOf(civil(KP_START_YMD)))
+                       / (7 * 86400000)) + 1;
+  // Dulu di-clamp Math.min(n, 24), yang diam-diam menerbitkan laporan berlabel
+  // "KP 24" selamanya. Lebih baik berhenti dan menyebut sebabnya.
+  if (n < 1 || n > MINGGU_MAX) {
+    throw new Error(`Minggu terhitung ${n}, di luar rentang 1-${MINGGU_MAX}. KP_START di .env `
+      + `(${KP_START_YMD}) masih periode KP lalu. Perbaiki KP_START, atau jalankan `
+      + `dengan MINGGU_OVERRIDE=N.`);
+  }
+  return n;
 }
 
 function fmtDate(d) {
@@ -81,67 +89,46 @@ function hl(raw) {
     .replace(/(\/\/[^\n]*)/g, '<span class="cmt">$1</span>');
 }
 
-// ── Codex CLI ─────────────────────────────────────────────────────────────────
-function callCodex(prompt) {
-  const res = spawnSync(cfg.CODEX_BIN, [
-    'exec', '--json', '--ephemeral', '--skip-git-repo-check',
-    '-m', 'gpt-5.5', prompt,
-  ], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 180000 });
-
-  const text = parseCodexOutput(res);
-  if (!text) throw new Error('Codex CLI returned no output');
-  const raw = text.replace(/^\`\`\`(?:json)?\n?/m, '').replace(/\n?\`\`\`$/m, '').trim();
-  return JSON.parse(raw);
-}
-
-function parseCodexOutput(res) {
-  if (!res.stdout) return null;
-  const lines = res.stdout.trim().split('\n');
-  for (const line of lines) {
-    try {
-      const obj = JSON.parse(line);
-      if (obj.type === 'item.completed' && obj.item && obj.item.text) {
-        return obj.item.text.trim();
-      }
-    } catch {}
-  }
-  return null;
-}
-
-// ── GitLab ────────────────────────────────────────────────────────────────────
-async function getWeekCommits() {
+// ── Commit GitHub ─────────────────────────────────────────────────────────
+/** Sapu SEMUA branch: pekerjaan yang belum di-merge tetap harus terlihat. */
+function getWeekCommits() {
+  assertConfigured();
   const { monday, friday } = getWeekBounds();
-  const events = await fetchJSON(
-    `${GITLAB_URL}/api/v4/events?action=pushed&per_page=100`,
-    { 'PRIVATE-TOKEN': GITLAB_TOKEN }
-  );
-  if (!Array.isArray(events)) return [];
-
-  const weekEvents = events.filter(e => {
-    const d = new Date(e.created_at);
-    return d >= monday && d <= friday;
-  });
-
-  const seen = new Set();
-  const commits = [];
-  const cache = {};
-
-  for (const ev of weekEvents) {
-    const title = (ev.push_data || {}).commit_title;
-    if (!title || seen.has(title)) continue;
-    seen.add(title);
-    if (!cache[ev.project_id]) {
-      try {
-        const p = await fetchJSON(`${GITLAB_URL}/api/v4/projects/${ev.project_id}`, { 'PRIVATE-TOKEN': GITLAB_TOKEN });
-        cache[ev.project_id] = p.name || `project-${ev.project_id}`;
-      } catch { cache[ev.project_id] = `project-${ev.project_id}`; }
-    }
-    commits.push({ project: cache[ev.project_id], message: title });
-  }
-  return commits;
+  return collect(ymd(monday), ymd(friday))
+    .map(c => ({ project: c.repo, message: c.message }));
 }
 
-// ── Report generation via Codex ──────────────────────────────────────────────
+// ── Report generation via Sumopod ──────────────────────────────────────────────
+const SYSTEM_LAPORAN = 'Kamu menulis laporan mingguan Kerja Praktek mahasiswa Teknik '
+  + 'Informatika dalam Bahasa Indonesia formal dan teknis. Balas HANYA satu objek '
+  + 'JSON valid sesuai schema yang diberikan, tanpa teks lain.';
+
+/**
+ * Model mengabaikan schema diam-diam, jadi bentuknya diperiksa di sini, bukan
+ * dipercaya. Menolak, bukan menambal: laporan setengah jadi lebih buruk
+ * daripada laporan yang tidak terbit.
+ */
+function validateReport(r) {
+  const bad = [];
+  const sec = Array.isArray(r.sections) ? r.sections : [];
+  if (!r.ringkasan)                       bad.push('ringkasan kosong');
+  if (!r.latarBelakang?.paragraf1 ||
+      !r.latarBelakang?.paragraf2)        bad.push('latarBelakang kurang paragraf');
+  if (sec.length !== 3)                   bad.push(`sections ${sec.length}, harus 3`);
+  if (!sec[0]?.cuplikanKode?.kode)        bad.push('section 1 tanpa cuplikanKode');
+  if (!sec[1]?.cuplikanKode?.kode)        bad.push('section 2 tanpa cuplikanKode');
+  if (sec.some(x => !x?.judul || !x?.isi)) bad.push('ada section tanpa judul/isi');
+  const tbl = r.tabelPerbandingan;
+  if (!Array.isArray(tbl) || tbl.length !== 3)
+    bad.push(`tabelPerbandingan ${Array.isArray(tbl) ? tbl.length : 'bukan array'}, harus 3`);
+  const hd = r.hasilDampak;
+  if (!Array.isArray(hd) || hd.length !== 4)
+    bad.push(`hasilDampak ${Array.isArray(hd) ? hd.length : 'bukan array'}, harus 4`);
+  if (!/\n\s*\n/.test(r.penutup || '')) bad.push('penutup tanpa pemisah paragraf');
+  if (bad.length) throw new Error(bad.join('; '));
+  return r;
+}
+
 async function generateReport(commits, minggu, monday, friday) {
   const commitList = commits.length > 0
     ? commits.map(c => `- [${c.project}] ${c.message}`).join('\n')
@@ -219,7 +206,21 @@ JSON schema yang WAJIB diikuti:
 6. penutup: 2 paragraf dipisah dengan \\n\\n
 7. Bahasa Indonesia formal dan teknis — jangan menyebut hash commit atau nama branch`;
 
-  return callCodex(prompt);
+  let lastErr;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const user = attempt === 1 ? prompt
+      : prompt + '\n\nPERCOBAAN ULANG: jawaban sebelumnya melanggar schema ('
+               + lastErr.message + '). Penuhi setiap ATURAN KERAS secara harfiah.';
+    try {
+      return validateReport(await askJson({
+        system: SYSTEM_LAPORAN, user, model: MODEL_LAPORAN, maxTokens: MAX_TOKENS,
+      }));
+    } catch (e) {
+      lastErr = e;
+      process.stderr.write(`  laporan percobaan ${attempt} ditolak: ${e.message}\n`);
+    }
+  }
+  throw new Error(`LLM gagal memenuhi schema laporan: ${lastErr.message}`);
 }
 
 // ── HTML builder ──────────────────────────────────────────────────────────────
@@ -440,12 +441,12 @@ async function main() {
     const { monday, friday } = getWeekBounds();
     process.stderr.write(`Laporan minggu ${minggu}: ${fmtDate(monday)} – ${fmtDate(friday)}\n`);
 
-    currentStep = 'Fetch GitLab commits';
-    const commits = await getWeekCommits();
+    currentStep = 'Ambil commit GitHub';
+    const commits = getWeekCommits();
     process.stderr.write(`Commits: ${commits.length}\n`);
 
-    currentStep = 'Codex CLI generate report';
-    process.stderr.write('Calling Codex...\n');
+    currentStep = 'Generate laporan (Sumopod)';
+    process.stderr.write(`Memanggil ${MODEL_LAPORAN}...\n`);
     const report   = await generateReport(commits, minggu, monday, friday);
     const hasMermaid = !!(report.arsitekturDiagram &&
       typeof report.arsitekturDiagram === 'string' &&
@@ -470,4 +471,38 @@ async function main() {
   }
 }
 
-main();
+function selfTest() {
+  const assert = require('assert');
+
+  // Tanggal sipil: 10 Agustus 2026 adalah hari Senin.
+  assert.strictEqual(ymd(mondayOf(civil('2026-08-10'))), '2026-08-10');
+  assert.strictEqual(ymd(mondayOf(civil('2026-08-14'))), '2026-08-10', 'Jumat -> Senin yang sama');
+  assert.strictEqual(ymd(mondayOf(civil('2026-08-16'))), '2026-08-10', 'Minggu masih minggu itu');
+  assert.strictEqual(ymd(addDays(mondayOf(civil('2026-08-12')), 4)), '2026-08-14');
+
+  const ok = {
+    ringkasan: 'x',
+    latarBelakang: { paragraf1: 'a', paragraf2: 'b' },
+    tabelPerbandingan: [1, 2, 3].map(i => ({ aspek: `a${i}`, sebelum: 's', sesudah: 't' })),
+    sections: [1, 2, 3].map(i => ({
+      judul: `j${i}`, isi: 'p',
+      cuplikanKode: i === 3 ? null : { judul: 'k', kode: 'const a = 1', penjelasan: 'p' },
+    })),
+    hasilDampak: ['a', 'b', 'c', 'd'],
+    penutup: 'satu\n\ndua',
+  };
+  assert.strictEqual(validateReport(ok), ok);
+
+  const drop = k => { const c = JSON.parse(JSON.stringify(ok)); k(c); return c; };
+  assert.throws(() => validateReport(drop(c => c.sections.pop())), /sections 2/);
+  assert.throws(() => validateReport(drop(c => { c.sections[1].cuplikanKode = null; })),
+                /section 2 tanpa cuplikanKode/);
+  assert.throws(() => validateReport(drop(c => c.tabelPerbandingan.pop())), /tabelPerbandingan 2/);
+  assert.throws(() => validateReport(drop(c => c.hasilDampak.pop())), /hasilDampak 3/);
+  assert.throws(() => validateReport(drop(c => { c.penutup = 'satu paragraf saja'; })),
+                /penutup tanpa pemisah/);
+  console.log('self-test OK');
+}
+
+if (process.argv.includes('--self-test')) selfTest();
+else main();

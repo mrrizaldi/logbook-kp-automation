@@ -10,6 +10,8 @@
 'use strict';
 
 const URL_CHAT = 'https://ai.sumopod.com/v1/chat/completions';
+// Default = kegiatan harian (jawaban pendek). generate-laporan.js meminta
+// model lain lewat opsi `model`, jangan tambah konstanta kedua di sini.
 const MODEL    = 'MiniMax-M2.7-highspeed';
 const TIMEOUT  = 120000;
 
@@ -17,10 +19,10 @@ const log = (...a) => process.stderr.write(a.join(' ') + '\n');
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 
 /**
- * @param {{system?: string, user: string, maxTokens?: number}} opts
+ * @param {{system?: string, user: string, maxTokens?: number, model?: string}} opts
  * @returns {Promise<object>} the parsed JSON object the model returned
  */
-async function askJson({ system, user, maxTokens = 2000 }) {
+async function askJson({ system, user, maxTokens = 2000, model = MODEL }) {
   const key = process.env.SUMOPOD_API_KEY;
   if (!key) throw new Error('SUMOPOD_API_KEY tidak ada di environment');
 
@@ -29,7 +31,7 @@ async function askJson({ system, user, maxTokens = 2000 }) {
   messages.push({ role: 'user', content: user });
 
   const payload = {
-    model: MODEL,
+    model,
     messages,
     // Reasoning tokens are billed against max_tokens, so a small ceiling
     // truncates the answer before it starts. 2000 is the floor, not a target.
@@ -69,10 +71,11 @@ async function askJson({ system, user, maxTokens = 2000 }) {
       const content = (choice.message?.content || '').trim();
       if (!content) throw new Error('Jawaban kosong');
 
-      log(`  llm: ${MODEL} finish=${choice.finish_reason} `
+      log(`  llm: ${model} finish=${choice.finish_reason} `
           + `tokens=${envelope.usage?.total_tokens ?? '?'} chars=${content.length}`);
       // MiniMax wraps its answer in a ```json fence even under
-      // response_format json_object, so strip it before parsing.
+      // response_format json_object, so strip it before parsing. Harmless for
+      // models that do not fence.
       const bare = content.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '').trim();
       try {
         return JSON.parse(bare);

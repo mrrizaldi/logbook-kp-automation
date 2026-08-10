@@ -39,15 +39,16 @@ module.exports = {
     dosen: required('STUDENT_DOSEN'),
   },
 
-  // KP schedule
+  // KP schedule — KP_START harus Senin pertama periode BERJALAN.
   KP_START     : new Date(`${required('KP_START')}T00:00:00+07:00`),
-  KP_SEMESTER  : process.env.KP_SEMESTER   || '2',
-  MATAKULIAH_ID: process.env.MATAKULIAH_ID || '204693',
-  TAHUN        : process.env.TAHUN         || '2025',
+  // TAHUN, KP_SEMESTER, dan MATAKULIAH_ID sudah dibuang: submit-logbook.js
+  // meng-scrape ketiganya dari halaman, dan pola `process.env.X || default`
+  // membuat nilai periode lalu diam-diam menang. Jangan dikembalikan.
 
-  // GitLab (for commit-based kegiatan & laporan; leave blank to skip)
-  GITLAB_URL  : process.env.GITLAB_URL   || '',
-  GITLAB_TOKEN: process.env.GITLAB_TOKEN || '',
+  // Commit sekarang dari GitHub lewat github-commits.js, yang otentikasinya
+  // ikut gh CLI (~/.config/gh/hosts.yml). Tidak ada token repo di sini.
+  GITHUB_REPOS : process.env.GITHUB_REPOS  || '',
+  GITHUB_AUTHOR: process.env.GITHUB_AUTHOR || '',
 
   // Telegram bot
   TELEGRAM_TOKEN  : required('TELEGRAM_TOKEN'),
@@ -56,14 +57,8 @@ module.exports = {
   TELEGRAM_CHAT_ID: required('TELEGRAM_CHAT_ID'),
 
   // Chromium — auto-detected from ms-playwright cache, or set CHROMIUM_PATH.
-  // Only generate-laporan.js and test-e2e.js still need a browser;
-  // submit-logbook.js is pure HTTP.
+  // Hanya generate-laporan.js yang masih perlu browser (render PDF);
+  // submit-logbook.js murni HTTP.
   CHROMIUM: findChromium(),
-
-  // DEAD PATH, kept only so generate-laporan.js fails the way it already did.
-  // ~/.nvm was deleted, so this binary does not exist. That script has not been
-  // migrated to llm.js yet — see CLAUDE.md "Yang belum dikerjakan".
-  CODEX_BIN: process.env.CODEX_BIN ||
-    `${process.env.HOME}/.nvm/versions/node/v22.20.0/bin/codex`,
 
 };

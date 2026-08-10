@@ -1,10 +1,10 @@
 {
   "name": "online-mis-automation",
   "version": "1.0.0",
-  "description": "",
-  "main": "generate-kegiatan.js",
+  "description": "Automasi logbook + laporan mingguan KP PENS",
+  "main": "submit-logbook.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "node submit-logbook.js --self-test && node github-commits.js --self-test && node generate-kegiatan.js --self-test && node generate-laporan.js --self-test"
   },
   "keywords": [],
   "author": "",

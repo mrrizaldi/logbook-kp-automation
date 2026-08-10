@@ -1,13 +1,14 @@
 # CLAUDE.md — online-mis-automation
 
-Terakhir diperbarui: 10 Agustus 2026 (periode KP baru, setelah rework klien HTTP).
+Terakhir diperbarui: 10 Agustus 2026 (penjadwalan systemd + migrasi laporan ke Sumopod/GitHub).
 
 ## Apa ini
 
 Automasi KP (Kerja Praktek) PENS di online.mis.pens.ac.id.
 
 - **Logbook harian**: `submit-logbook.js` — klien HTTP murni, **tanpa browser**
-- **Laporan mingguan**: `generate-laporan.js` — **BELUM di-rework, saat ini rusak** (lihat bagian akhir)
+- **Laporan mingguan**: `generate-laporan.js` — Sumopod + GitHub, render PDF via Chromium
+- **Penjadwalan**: systemd **user timer**, Senin–Jumat 19:00 WIB (bukan cron)
 - **Notifikasi**: bot Telegram `@logbook_autobot` (khusus logbook, terpisah dari bot monitoring)
 
 Periode berjalan: **3 Agustus – 23 Oktober 2026**, tahun ajaran 2026/2027, semester 1 (Ganjil),
@@ -22,6 +23,47 @@ Direktori: `~/dev/online-mis-automation/`.
 
 `sudo` lewat MCP **tidak bisa** — minta password, tidak ada NOPASSWD. Perubahan yang butuh
 root harus dijalankan manusia di shell server.
+
+---
+
+## Penjadwalan: systemd user timer (BUKAN cron)
+
+`~/.config/systemd/user/logbook-submit.{service,timer}` — unit **user**, bukan system.
+
+Alasan memilih timer: `journalctl` memberi jejak per-run, sementara cron gagal senyap.
+`Environment=` juga eksplisit, tidak menggantungkan diri pada PATH warisan.
+
+```ini
+# logbook-submit.timer
+OnCalendar=Mon..Fri 19:00 Asia/Jakarta
+Persistent=true          # homeserver mati jam 19:00 -> job dikejar saat hidup lagi
+RandomizedDelaySec=0
+```
+
+- **`loginctl enable-linger mrrizaldi` WAJIB.** Tanpa linger, unit user mati begitu sesi SSH
+  ditutup dan timer tidak pernah menyala. Ini mode gagal paling senyap di user timer.
+  Cek: `loginctl show-user mrrizaldi -p Linger` → `Linger=yes`.
+- **`Persistent=true` berguna di sini**, berbeda dengan `pens-route` yang pakai
+  `OnUnitActiveSec` (di sana Persistent tidak ada artinya).
+- **`RemainAfterExit` JANGAN dipasang** — unit akan tersangkut `active (exited)` dan
+  `start` berikutnya jadi no-op.
+- **`PATH` ditulis penuh**: `/usr/bin/npm` adalah symlink mati ke `~/.nvm`. `node` diambil
+  dari `~/.proto/tools/node/26.4.0/bin`, `gh` dari `/usr/bin`.
+- `EnvironmentFile=/etc/sumopod.env` — kunci LLM tidak pernah masuk repo.
+- `SuccessExitStatus=0 2 3`: **2** entri hari ini sudah ada, **3** tidak ada commit.
+  Keduanya jawaban sah, bukan kegagalan; tanpa ini journal penuh unit failed palsu.
+
+**`ExecStart` menunjuk `run-logbook.sh`, bukan langsung `submit-logbook.js`.**
+`submit-logbook.js` tidak membuat teksnya sendiri — kegiatan harus dipasok lewat argumen
+atau stdin. Perekatnya **tidak boleh pipa**: dengan `pipefail`, exit code submit menimpa
+exit code generate, sehingga "tidak ada commit" (3) menyamar jadi "gagal" (1) dan tidak
+ada yang tahu bahwa teks harus ditulis manusia.
+
+```bash
+systemctl --user list-timers logbook-submit.timer   # NEXT harus hari kerja 19:00 WIB
+systemctl --user start logbook-submit.service       # uji manual
+journalctl --user -u logbook-submit -n 30 --no-pager
+```
 
 ---
 
@@ -120,8 +162,9 @@ Kata "update" lumrah di tulisan teknis Indonesia — pakai pembaruan/penyesuaian
 
 ## Sumber commit: GitHub, bukan GitLab
 
-GitLab Zero One Group **sudah dicabut** — `GITLAB_URL` dan `GITLAB_TOKEN` dikosongkan di `.env`
-supaya tidak menarik commit perusahaan lama ke logbook AIGRA EON.
+GitLab Zero One Group **sudah dicabut habis** — tidak ada `GITLAB_URL`/`GITLAB_TOKEN` lagi di
+`.env`, `config.js`, `setup.sh`, maupun README, supaya commit perusahaan lama tidak bisa
+menyelinap ke logbook AIGRA EON.
 
 `github-commits.js` pakai `gh api` (auth dari `~/.config/gh/hosts.yml`, tidak ada token di `.env`).
 
@@ -135,18 +178,35 @@ membuang sufiks `(#N)` supaya tidak dihitung dua kali.
 Jendela waktu **`+07:00` eksplisit di kedua ujung**, jangan `toISOString()`:
 
 ```
-since = <YYYY-MM-DD>T00:00:00+07:00
-until = <YYYY-MM-DD>T23:59:59+07:00
+since = <hari-awal>T00:00:00+07:00
+until = <hari-akhir>T23:59:59+07:00
 ```
+
+`collect(day, endDay)` menerima rentang, dan modulnya bisa di-`require`
+(blok CLI dijaga `require.main === module`). `generate-kegiatan.js` memakai satu hari;
+`generate-laporan.js` memakai Senin–Jumat minggu berjalan dalam **satu** sapuan branch.
 
 ---
 
 ## LLM: Sumopod HTTP via llm.js
 
-Claude CLI dan Codex CLI **sudah tidak dipakai** di jalur kegiatan — `~/.nvm` dihapus,
-jadi `~/.nvm/versions/node/v22.20.0/bin/{claude,codex}` dua-duanya path mati.
+Claude CLI dan Codex CLI **sudah tidak dipakai di mana pun** — `~/.nvm` dihapus, jadi
+`~/.nvm/versions/node/v22.20.0/bin/{claude,codex}` dua-duanya path mati. `CODEX_BIN` sudah
+dihapus dari `config.js`; jangan dikembalikan.
 
-`llm.js` → `POST https://ai.sumopod.com/v1/chat/completions`, model **`MiniMax-M2.7-highspeed`**.
+`llm.js` → `POST https://ai.sumopod.com/v1/chat/completions`. Model dipilih pemanggil lewat
+opsi `model`; jangan tambah konstanta model kedua di `llm.js`.
+
+| Pemakai | Model | `max_tokens` |
+|---|---|---|
+| `generate-kegiatan.js` | `MiniMax-M2.7-highspeed` | 2000 |
+| `generate-laporan.js` | **`deepseek-v4-flash`** | **16000** |
+
+**Kenapa laporan pakai model dan plafon berbeda:** keluaran JSON laporan berisi ringkasan +
+2 paragraf latar belakang + tabel 3 baris + 3 section @2 paragraf + 2 cuplikan TypeScript +
+4 bullet + 2 paragraf penutup ≈ 3.000–4.500 token, sebelum overhead escaping JSON. Plafon
+MiniMax 8192 terlalu tipis begitu token reasoning ikut dipotong; gagalnya berupa JSON
+terpotong di tengah dan laporan tidak terbit sama sekali.
 
 - `max_tokens: 2000` **minimal**. Token reasoning ikut dipotong `max_tokens`; pernah kena
   `finish_reason: "length"` pada 200 token untuk jawaban sebaris.
@@ -162,7 +222,38 @@ jadi `~/.nvm/versions/node/v22.20.0/bin/{claude,codex}` dua-duanya path mati.
 3. Memakai kata terlarang server dari pesan commit.
 
 Kunci API ada di **`/etc/sumopod.env`** (`640 root:mrrizaldi`), bukan di `.env` repo.
-Dibaca lewat `set -a; . /etc/sumopod.env; set +a` atau `EnvironmentFile=` kalau nanti systemd.
+Dibaca lewat `set -a; . /etc/sumopod.env; set +a` di shell, atau `EnvironmentFile=` di unit systemd.
+
+---
+
+## Laporan mingguan (`generate-laporan.js`)
+
+Sudah dimigrasikan: **Sumopod + GitHub**. Tidak ada Codex, tidak ada GitLab.
+
+- Commit: `require('./github-commits')` → `collect(seninYMD, jumatYMD)`, semua branch.
+- LLM: `askJson({ model: 'deepseek-v4-flash', maxTokens: 16000 })`,
+  tetap `response_format: json_object`. **Jangan `json_schema`.**
+- Render PDF: **masih Playwright/Chromium**, dan itu memang tetap.
+  `~/.cache/ms-playwright/chromium_headless_shell-1217/...` masih ada (185 MB, playwright-core
+  1.59.1). Hanya jalur ini yang butuh browser; logbook murni HTTP.
+
+**Validasi bentuk sebelum render.** Model mengabaikan schema diam-diam, jadi `validateReport()`
+memeriksa: `sections.length === 3`, cuplikan kode ada di section 1 **dan** 2,
+`tabelPerbandingan.length === 3`, `hasilDampak.length === 4`, dan `penutup` memuat pemisah
+paragraf. Gagal → satu kali retry dengan pesan pelanggarannya → masih gagal → `sendAlert`
+Telegram dan **berhenti**. Laporan setengah jadi lebih buruk daripada laporan yang tidak terbit.
+
+**`sanitize.js` TIDAK dipakai di jalur laporan.** Pembuangan tanda baca itu milik field
+`kegiatan` di form MIS; laporan adalah PDF terpisah yang justru butuh tanda baca. Jangan
+sampai bocor ke sini.
+
+**Nomor minggu tidak lagi di-clamp.** Dulu `Math.min(n, 24)` diam-diam menerbitkan laporan
+berlabel "KP 24" selamanya begitu `KP_START` basi. Sekarang di luar `1..MINGGU_MAX` → throw
+dengan sebabnya. `MINGGU_MAX` default **12** (periode ini 12 minggu, periode lalu 24).
+
+Tanggal dihitung sebagai **tanggal sipil** (`Date.UTC` tengah malam) lalu ditampilkan di
+Asia/Jakarta. Mencampur `Date` waktu-lokal dengan `toLocaleString` adalah sumber bug
+geser-satu-hari yang sudah pernah kena.
 
 ---
 
@@ -201,9 +292,17 @@ node submit-logbook.js "teks"               # kirim sungguhan
 echo "teks" | node submit-logbook.js        # teks dari stdin
 MINGGU_OVERRIDE=3 node submit-logbook.js "teks"   # isi minggu terlewat
 
-node github-commits.js 2026-08-10           # JSON commit hari itu
+node github-commits.js 2026-08-10                 # JSON commit hari itu
+node github-commits.js 2026-08-10 2026-08-14      # rentang Senin-Jumat
+
 set -a; . /etc/sumopod.env; set +a
 node generate-kegiatan.js 2026-08-10        # teks kegiatan dari commit
+node generate-laporan.js                    # laporan minggu berjalan -> PDF -> Telegram
+MINGGU_OVERRIDE=3 node generate-laporan.js  # minggu tertentu
+
+# semua self-test (npm rusak, panggil node langsung)
+node submit-logbook.js --self-test && node github-commits.js --self-test \
+  && node generate-kegiatan.js --self-test && node generate-laporan.js --self-test
 ```
 
 Exit code `submit-logbook.js`: **0** sukses · **1** error · **2** entri hari ini sudah ada ·
@@ -218,12 +317,14 @@ ke manusia; tidak ada template karangan).
 |---|---|
 | `submit-logbook.js` | klien HTTP logbook, tanpa browser |
 | `sanitize.js` | dua lapis: tolak kata terlarang, petakan karakter tak aman |
-| `github-commits.js` | commit hari ini via `gh api`, semua branch |
+| `github-commits.js` | commit via `gh api`, semua branch, satu hari atau rentang |
 | `generate-kegiatan.js` | commit → teks kegiatan lewat `llm.js` |
 | `llm.js` | helper Sumopod, dipakai bersama |
 | `telegram.js` | `sendMessage(text, token)`, `sendDocument`, `sendAlert`, `api` |
-| `config.js` | dotenv `quiet: true`; masih melayani `generate-laporan.js` |
-| `generate-laporan.js` | **rusak, belum di-rework** |
+| `config.js` | dotenv `quiet: true`; identitas mahasiswa, `KP_START`, Chromium |
+| `generate-laporan.js` | laporan mingguan → PDF, Sumopod + GitHub + Chromium |
+| `run-logbook.sh` | perekat systemd: kegiatan → submit, tanpa pipa |
+| `~/.config/systemd/user/logbook-submit.{service,timer}` | penjadwalan, di luar repo |
 | `/etc/sumopod.env` | kunci Sumopod, di luar repo |
 
 ---
@@ -281,7 +382,9 @@ wg-quick. Status unit bukan bukti route ada.
 6. **dotenv v17 mencetak banner ke stdout.** Semua `require('dotenv').config()` wajib
    `{ quiet: true }`, kalau tidak stdout yang di-parse jadi kotor.
 7. **`npm` global rusak**: `/usr/bin/npm` menunjuk `~/.nvm` yang sudah dihapus. Yang hidup ada di
-   `~/.proto/tools/node/26.4.0/bin/npm`. `node` sendiri v26.4.0 dan normal.
+   `~/.proto/tools/node/26.4.0/bin/npm`. `node` sendiri v26.4.0 dan normal (`/usr/bin/node`
+   symlink ke proto). Karena itu `npm test` tidak jalan — panggil `node ... --self-test`
+   satu per satu, dan `PATH` di unit systemd ditulis penuh.
 8. **Radio `sesuai_kuliah` tidak memicu apa-apa.** Dropdown matakuliah sudah terisi saat fragmen
    dirender; tidak perlu menunggu AJAX (skrip lama menunggu 1500ms tanpa alasan). Nilai:
    Ya=1, Tidak=2. Kalau Tidak, `matakuliah` boleh kosong.
@@ -290,13 +393,13 @@ wg-quick. Status unit bukan bukti route ada.
 
 ## Yang belum dikerjakan
 
-- **`generate-laporan.js` rusak.** Masih memanggil `cfg.CODEX_BIN` (path `~/.nvm` yang sudah
-  tidak ada), masih memakai GitLab (`GITLAB_URL` kini kosong), masih memakai Playwright, dan
-  masih menghitung minggu dari `KP_START` (`2025-12-15`, periode lalu). Belum dimigrasikan ke
-  `llm.js` + `github-commits.js`.
-- **`test-e2e.js`** masih menguji alur Playwright yang sudah tidak ada.
-- **`.env` masih memuat `TAHUN`, `KP_SEMESTER`, `KP_START`, `MATAKULIAH_ID`.** Jangan dihapus
-  dulu: `generate-laporan.js` lewat `config.js` masih membacanya. `submit-logbook.js`
-  mengabaikan semuanya.
-- **Belum ada cron/timer untuk logbook.** Dijalankan manual.
-- **Bot logbook belum punya `getUpdates`** — baru kirim satu arah.
+- **`project-knowledge.md` masih berisi konteks Zero One Group (CCR/GCBC).** Selama file ini
+  belum ditulis ulang untuk AIGRA EON, `generate-laporan.js` akan menghasilkan laporan yang
+  **salah total** walau pipeline-nya sehat. Ini penghalang terakhir sebelum laporan dipakai.
+- **Belum ada timer untuk laporan mingguan.** Baru logbook harian yang terjadwal; laporan
+  masih dipanggil manual tiap Jumat.
+- **Bot logbook belum punya `getUpdates`** — baru kirim satu arah, jadi jalur "tidak ada commit,
+  tanya manusia" masih berakhir di notifikasi Telegram, bukan tanya-jawab.
+- **`.env` sudah dibersihkan**: `GITLAB_*`, `TAHUN`, `KP_SEMESTER`, `MATAKULIAH_ID` dihapus,
+  dan `KP_START` dikoreksi `2025-12-15` → **`2026-08-03`** (Senin pertama periode berjalan;
+  cocok dengan minggu 2 yang dilaporkan server untuk 10 Agustus).

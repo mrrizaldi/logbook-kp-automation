@@ -4,6 +4,7 @@
  *
  *   node github-commits.js            # hari ini (WIB)
  *   node github-commits.js 2026-08-10
+ *   node github-commits.js 2026-08-10 2026-08-14   # rentang Senin-Jumat
  *
  * stdout: JSON [{ repo, message }]   stderr: progress
  * Exit 0 even when there are no commits — an empty day is a valid answer.
@@ -31,9 +32,12 @@ const todayJakarta = () =>
  * Explicit +07:00 on both ends. Not toISOString(): that emits UTC, which walks
  * the window 7 hours back and drags in the previous evening's commits.
  */
-function windowWIB(day) {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) throw new Error(`Tanggal tidak valid: ${day}`);
-  return { since: `${day}T00:00:00+07:00`, until: `${day}T23:59:59+07:00` };
+function windowWIB(day, endDay = day) {
+  for (const d of [day, endDay]) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) throw new Error(`Tanggal tidak valid: ${d}`);
+  }
+  if (endDay < day) throw new Error(`Rentang terbalik: ${day} sampai ${endDay}`);
+  return { since: `${day}T00:00:00+07:00`, until: `${endDay}T23:59:59+07:00` };
 }
 
 function ghApi(endpoint) {
@@ -52,8 +56,8 @@ function ghApi(endpoint) {
  */
 const dedupKey = subject => subject.replace(/\s*\(#\d+\)\s*$/, '').toLowerCase();
 
-function collect(day) {
-  const { since, until } = windowWIB(day);
+function collect(day, endDay = day) {
+  const { since, until } = windowWIB(day, endDay);
   const seen = new Set();
   const out = [];
 
@@ -90,7 +94,11 @@ function selfTest() {
   const assert = require('assert');
   assert.deepStrictEqual(windowWIB('2026-08-10'),
     { since: '2026-08-10T00:00:00+07:00', until: '2026-08-10T23:59:59+07:00' });
+  assert.deepStrictEqual(windowWIB('2026-08-10', '2026-08-14'),
+    { since: '2026-08-10T00:00:00+07:00', until: '2026-08-14T23:59:59+07:00' },
+    'rentang Senin-Jumat untuk laporan mingguan');
   assert.throws(() => windowWIB('10-08-2026'), /tidak valid/);
+  assert.throws(() => windowWIB('2026-08-14', '2026-08-10'), /terbalik/);
   assert.ok(/^\d{4}-\d{2}-\d{2}$/.test(todayJakarta()));
   assert.strictEqual(dedupKey('feat(db): record which account a payment went to (#6)'),
                      dedupKey('feat(db): record which account a payment went to'),
@@ -99,19 +107,31 @@ function selfTest() {
   console.log('self-test OK');
 }
 
-if (process.argv.includes('--self-test')) {
-  selfTest();
-} else {
-  try {
-    if (!REPOS.length) throw new Error('GITHUB_REPOS kosong di .env');
-    if (!AUTHOR)       throw new Error('GITHUB_AUTHOR kosong di .env');
-    const day = process.argv.slice(2).find(a => !a.startsWith('--')) || todayJakarta();
-    log(`Hari ${day} WIB · repo: ${REPOS.join(', ')} · author: ${AUTHOR}`);
-    const commits = collect(day);
-    log(`${commits.length} commit setelah buang merge dan duplikat`);
-    process.stdout.write(JSON.stringify(commits, null, 2) + '\n');
-  } catch (e) {
-    log(`GAGAL: ${e.message}`);
-    process.exit(1);
+function assertConfigured() {
+  if (!REPOS.length) throw new Error('GITHUB_REPOS kosong di .env');
+  if (!AUTHOR)       throw new Error('GITHUB_AUTHOR kosong di .env');
+}
+
+// require.main guard: generate-laporan.js me-require modul ini untuk jendela
+// Senin-Jumat, dan tanpa guard blok CLI di bawah ikut jalan saat di-require.
+if (require.main === module) {
+  if (process.argv.includes('--self-test')) {
+    selfTest();
+  } else {
+    try {
+      assertConfigured();
+      const args = process.argv.slice(2).filter(a => !a.startsWith('--'));
+      const day    = args[0] || todayJakarta();
+      const endDay = args[1] || day;
+      log(`${day} sampai ${endDay} WIB \u00b7 repo: ${REPOS.join(', ')} \u00b7 author: ${AUTHOR}`);
+      const commits = collect(day, endDay);
+      log(`${commits.length} commit setelah buang merge dan duplikat`);
+      process.stdout.write(JSON.stringify(commits, null, 2) + '\n');
+    } catch (e) {
+      log(`GAGAL: ${e.message}`);
+      process.exit(1);
+    }
   }
 }
+
+module.exports = { collect, windowWIB, todayJakarta, assertConfigured };

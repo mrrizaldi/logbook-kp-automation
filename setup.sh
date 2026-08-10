@@ -53,9 +53,8 @@ else
   read -p "  Company name (PT ...): " pt
   read -p "  Supervisor name (dosen): " dosen
   read -p "  KP start date (YYYY-MM-DD, first Monday): " kp_start
-  read -p "  Matakuliah ID (from logbook dropdown, e.g. 204693): " mk_id
-  read -p "  GitLab URL (leave blank to skip): " gl_url
-  read -p "  GitLab private token (leave blank to skip): " gl_token
+  read -p "  GitHub repos (owner/repo, comma-separated): " gh_repos
+  read -p "  GitHub username (commit author): " gh_author
   read -p "  Telegram bot token: " tg_token
   read -p "  Telegram chat ID: " tg_chat
 
@@ -68,9 +67,8 @@ else
     -e "s|STUDENT_PT=.*|STUDENT_PT=${pt}|" \
     -e "s|STUDENT_DOSEN=.*|STUDENT_DOSEN=${dosen}|" \
     -e "s|KP_START=.*|KP_START=${kp_start}|" \
-    -e "s|MATAKULIAH_ID=.*|MATAKULIAH_ID=${mk_id}|" \
-    -e "s|GITLAB_URL=.*|GITLAB_URL=${gl_url}|" \
-    -e "s|GITLAB_TOKEN=.*|GITLAB_TOKEN=${gl_token}|" \
+    -e "s|GITHUB_REPOS=.*|GITHUB_REPOS=${gh_repos}|" \
+    -e "s|GITHUB_AUTHOR=.*|GITHUB_AUTHOR=${gh_author}|" \
     -e "s|TELEGRAM_TOKEN=.*|TELEGRAM_TOKEN=${tg_token}|" \
     -e "s|TELEGRAM_CHAT_ID=.*|TELEGRAM_CHAT_ID=${tg_chat}|" \
     .env
@@ -87,12 +85,12 @@ else
   warn "This file is gitignored (it may contain company-specific info)."
 fi
 
-section "6. Claude CLI login"
-echo "Run the following to authenticate Claude CLI (one-time browser login):"
+section "6. Auth"
+echo "GitHub commits use the gh CLI:"
 echo ""
-echo "  claude"
+echo "  gh auth login"
 echo ""
-echo "After login, credentials are saved to ~/.claude/.credentials.json"
+echo "The LLM key is read from SUMOPOD_API_KEY (see /etc/sumopod.env), never .env"
 
 section "7. Test run"
 echo "Run a quick test:"

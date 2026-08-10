@@ -63,16 +63,13 @@ cp project-knowledge.example.md project-knowledge.md
 | `STUDENT_KELAS` | — | Class string, default `3 D4 IT A` |
 | `STUDENT_PT` | ✅ | Company name where you do KP |
 | `STUDENT_DOSEN` | ✅ | Supervisor / dosen pembimbing full name |
-| `KP_START` | ✅ | First Monday of KP, format `YYYY-MM-DD` |
-| `KP_SEMESTER` | — | Semester number, default `2` |
-| `TAHUN` | — | Academic year, default `2025` |
-| `MATAKULIAH_ID` | — | ID from logbook dropdown, default `204693` |
-| `GITLAB_URL` | — | GitLab base URL (leave blank to skip commit-based content) |
-| `GITLAB_TOKEN` | — | GitLab personal access token (scope: `read_api`) |
+| `KP_START` | ✅ | First Monday of the CURRENT KP period, `YYYY-MM-DD` |
+| `GITHUB_REPOS` | ✅ | Comma-separated `owner/repo` list scanned for commits |
+| `GITHUB_AUTHOR` | ✅ | GitHub username whose commits are counted |
 | `TELEGRAM_TOKEN` | ✅ | Bot token from @BotFather |
 | `TELEGRAM_CHAT_ID` | ✅ | Your Telegram chat/user ID (get from [@userinfobot](https://t.me/userinfobot)) |
 | `CHROMIUM_PATH` | — | Override Chromium binary path (auto-detected if unset) |
-| `CLAUDE_BIN` | — | Override Claude CLI path (default: `~/.nvm/.../bin/claude`) |
+| `SUMOPOD_API_KEY` | ✅ | LLM key — from `/etc/sumopod.env`, **not** from `.env` |
 
 ---
 
