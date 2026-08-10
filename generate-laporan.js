@@ -2,14 +2,17 @@
 /**
  * generate-laporan.js — Laporan Mingguan KP sebagai PDF.
  *
+ *   node generate-laporan.js --dry-run   # render PDF, TIDAK kirim ke Telegram
+ *
  * Commit: github-commits.js (semua branch, Senin 00:00 – Jumat 23:59 WIB).
  * LLM   : Sumopod lewat llm.js.
  *
  * Model laporan sengaja BEDA dari kegiatan harian: ringkasan + 2 paragraf latar
  * belakang + tabel 3 baris + 3 section @2 paragraf + 2 cuplikan TypeScript +
- * 4 bullet + 2 paragraf penutup ≈ 3.000-4.500 token sebelum overhead escaping
- * JSON. Plafon MiniMax 8192 terlalu tipis begitu token reasoning ikut dipotong;
- * gagalnya berupa JSON terpotong di tengah dan laporan tidak terbit.
+ * 4 bullet + 2 paragraf penutup, dan token reasoning ikut dipotong max_tokens.
+ * Terukur: percobaan pada plafon 8192 gagal berulang dengan
+ * finish_reason=length. Yang menentukan bukan nama modelnya melainkan
+ * max_output_tokens-nya — cek /v1/models sebelum mengganti model di sini.
  *
  * sanitize.js TIDAK dipakai di sini. Pembuangan tanda baca itu milik field
  * kegiatan di form MIS; laporan adalah PDF terpisah yang justru butuh tanda baca.
@@ -24,7 +27,10 @@ const { collect, assertConfigured } = require('./github-commits');
 const { sendDocument, sendAlert } = require('./telegram');
 
 // ── Config ────────────────────────────────────────────────────────────────
-const MODEL_LAPORAN = 'deepseek-v4-flash';
+// deepseek-v4-PRO, bukan flash. Cek /v1/models: flash punya
+// max_output_tokens 8192 — plafon yang sama dengan MiniMax, jadi memintanya
+// 16000 hanya dijepit server dan gagal sebagai JSON terpotong. Pro 65535.
+const MODEL_LAPORAN = 'deepseek-v4-pro';
 const MAX_TOKENS    = 16000;
 const CHROMIUM      = cfg.CHROMIUM;
 const DIR           = __dirname;
@@ -139,27 +145,6 @@ async function generateReport(commits, minggu, monday, friday) {
 ## Pengetahuan Proyek
 ${PROJECT_KNOWLEDGE}
 
-## Contoh Kode Nyata dari Repositori
-\`\`\`typescript
-// SEBELUM refactor — field boolean disimpan sebagai enum string
-pre_accredited_required: z.enum(['yes', 'no']).or(z.literal('')),
-request_published_proposal: z.enum(['yes', 'no'], 'Required')
-  .or(z.literal('')).refine((val) => val !== '', { message: 'Required' }),
-
-// SESUDAH refactor — tipe boolean native Zod
-pre_accredited_required: z.boolean().nullable(),
-request_published_proposal: z.boolean().nullable()
-  .refine((val) => val !== null, { message: 'Request for proposal is required' }),
-
-// Penambahan status Forthcoming
-const boolYesNo = (v: unknown): string => {
-  if (v === true  || v === 'yes') return 'Yes'
-  if (v === false || v === 'no')  return 'No'
-  if (v === 'forthcoming')        return 'Forthcoming'
-  return ''
-}
-\`\`\`
-
 ## Data Minggu Ke-${minggu}
 - Nama: ${STUDENT.nama} | PT: ${STUDENT.pt}
 - Periode: ${fmtDate(monday)} – ${fmtDate(friday)}
@@ -200,11 +185,15 @@ JSON schema yang WAJIB diikuti:
 ## ATURAN KERAS yang TIDAK BOLEH DILANGGAR:
 1. sections: buat TEPAT 3 section dengan tema yang berbeda berdasarkan kelompok commit
 2. cuplikanKode: WAJIB ada di section ke-1 DAN section ke-2. Section ke-3 boleh null
-3. Kode di cuplikanKode harus REALISTIS — gunakan TypeScript, sesuai konteks proyek (Zod schema, Drizzle ORM, React Router, atau konstanta). Bisa mengacu contoh kode di atas
+3. Kode di cuplikanKode harus REALISTIS dan TypeScript, memakai pustaka dan pola yang DISEBUT di bagian Pengetahuan Proyek di atas. Jangan memakai pustaka yang tidak disebut di sana
 4. tabelPerbandingan: TEPAT 3 baris
-5. hasilDampak: TEPAT 4 bullet, sebutkan nama modul spesifik (Questionnaire, Window, Public, Application, dll)
+5. hasilDampak: TEPAT 4 bullet, sebutkan nama modul spesifik yang ada di bagian Pengetahuan Proyek
 6. penutup: 2 paragraf dipisah dengan \\n\\n
-7. Bahasa Indonesia formal dan teknis — jangan menyebut hash commit atau nama branch`;
+7. Bahasa Indonesia formal dan teknis — jangan menyebut hash commit atau nama branch
+8. Nama tabel, kolom, berkas, dan fungsi harus PERSIS seperti yang tertulis di bagian
+   Pengetahuan Proyek. DILARANG menerjemahkannya ke Inggris dan dilarang mengarang nama baru.
+   Kalau sebuah identifier tidak disebut di Pengetahuan Proyek, jangan sebutkan sama sekali.
+   Nama tabel WAJIB diambil dari daftar di bagian "Nama Tabel" — di luar daftar itu tidak ada`;
 
   let lastErr;
   for (let attempt = 1; attempt <= 2; attempt++) {
@@ -459,8 +448,12 @@ async function main() {
     currentStep = 'Generate PDF (Chromium)';
     const pdfPath = await generatePDF(html, minggu, hasMermaid);
 
-    currentStep = 'Send to Telegram';
     process.stdout.write(pdfPath);
+    if (process.argv.includes('--dry-run')) {
+      process.stderr.write('\nDRY RUN — PDF dirender, tidak dikirim ke Telegram\n');
+      return;
+    }
+    currentStep = 'Send to Telegram';
     await sendDocument(pdfPath, `\u{1F4C4} Laporan Mingguan KP \u2014 Minggu ${minggu}`);
   } catch (err) {
     process.stderr.write(`generate-laporan GAGAL at [${currentStep}]: ${err.message}\n`);

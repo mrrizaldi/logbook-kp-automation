@@ -200,13 +200,31 @@ opsi `model`; jangan tambah konstanta model kedua di `llm.js`.
 | Pemakai | Model | `max_tokens` |
 |---|---|---|
 | `generate-kegiatan.js` | `MiniMax-M2.7-highspeed` | 2000 |
-| `generate-laporan.js` | **`deepseek-v4-flash`** | **16000** |
+| `generate-laporan.js` | **`deepseek-v4-pro`** | **16000** |
 
-**Kenapa laporan pakai model dan plafon berbeda:** keluaran JSON laporan berisi ringkasan +
+**Kenapa laporan pakai model dan plafon berbeda:** keluaran JSON laporan panjang (ringkasan +
 2 paragraf latar belakang + tabel 3 baris + 3 section @2 paragraf + 2 cuplikan TypeScript +
-4 bullet + 2 paragraf penutup ≈ 3.000–4.500 token, sebelum overhead escaping JSON. Plafon
-MiniMax 8192 terlalu tipis begitu token reasoning ikut dipotong; gagalnya berupa JSON
-terpotong di tengah dan laporan tidak terbit sama sekali.
+4 bullet + 2 paragraf penutup) dan token reasoning ikut dipotong `max_tokens`. Pada plafon
+8192 gagalnya berupa **JSON terpotong di tengah** dan laporan tidak terbit sama sekali.
+
+**Yang menentukan bukan nama model, melainkan `max_output_tokens`-nya.** `/v1/models`
+melaporkan:
+
+| Model | `max_output_tokens` |
+|---|---|
+| `MiniMax-M2.7-highspeed` | 8192 (tidak dilaporkan, perilaku setara) |
+| `deepseek-v4-flash` | **8192** |
+| `deepseek-v4-pro` | **65535** |
+
+`deepseek-v4-flash` sempat dipakai dan **gagal**: plafonnya sama dengan MiniMax, jadi
+`max_tokens: 16000` hanya dijepit server lalu `finish_reason=length` dua kali berturut-turut.
+Cek `/v1/models` sebelum mengganti model di sini:
+
+```bash
+set -a; . /etc/sumopod.env; set +a
+curl -s -H "Authorization: Bearer $SUMOPOD_API_KEY" https://ai.sumopod.com/v1/models \
+  | python3 -m json.tool | grep -A3 max_output
+```
 
 - `max_tokens: 2000` **minimal**. Token reasoning ikut dipotong `max_tokens`; pernah kena
   `finish_reason: "length"` pada 200 token untuk jawaban sebaris.
@@ -231,8 +249,10 @@ Dibaca lewat `set -a; . /etc/sumopod.env; set +a` di shell, atau `EnvironmentFil
 Sudah dimigrasikan: **Sumopod + GitHub**. Tidak ada Codex, tidak ada GitLab.
 
 - Commit: `require('./github-commits')` → `collect(seninYMD, jumatYMD)`, semua branch.
-- LLM: `askJson({ model: 'deepseek-v4-flash', maxTokens: 16000 })`,
+- LLM: `askJson({ model: 'deepseek-v4-pro', maxTokens: 16000 })`,
   tetap `response_format: json_object`. **Jangan `json_schema`.**
+- `--dry-run`: render PDF tapi **tidak** kirim ke Telegram. Pakai ini untuk menguji jalur
+  laporan; tanpa flag itu PDF langsung terkirim begitu render selesai.
 - Render PDF: **masih Playwright/Chromium**, dan itu memang tetap.
   `~/.cache/ms-playwright/chromium_headless_shell-1217/...` masih ada (185 MB, playwright-core
   1.59.1). Hanya jalur ini yang butuh browser; logbook murni HTTP.
@@ -242,6 +262,19 @@ memeriksa: `sections.length === 3`, cuplikan kode ada di section 1 **dan** 2,
 `tabelPerbandingan.length === 3`, `hasilDampak.length === 4`, dan `penutup` memuat pemisah
 paragraf. Gagal → satu kali retry dengan pesan pelanggarannya → masih gagal → `sendAlert`
 Telegram dan **berhenti**. Laporan setengah jadi lebih buruk daripada laporan yang tidak terbit.
+
+**Isi laporan ditentukan `project-knowledge.md`, bukan kode.** File itu di-inject bulat-bulat
+ke prompt dan **gitignored** (memuat info perusahaan). Sudah ditulis ulang untuk
+**Aigra — Mini POS & ERP budidaya jamur** (repo `aigra-id/mep`); konteks CCR/GCBC Zero One
+Group sudah tidak ada, termasuk contoh kode Zod/Drizzle yang dulu di-hardcode di prompt.
+
+Model terbukti **menerjemahkan nama tabel Indonesia jadi Inggris** (`metode_pembayaran` →
+`payment_methods`) dan mengarang tabel yang tidak ada. Aturan prosa saja tidak cukup —
+yang menyelesaikannya adalah **daftar nama tabel eksplisit** di `project-knowledge.md`
+bagian "Nama Tabel". Kalau ada tabel baru, tambahkan ke daftar itu.
+
+Bagian **"Konteks Minggu Ini"** di ujung `project-knowledge.md` paling menentukan mutu
+laporan — perbarui tiap Jumat sebelum generate.
 
 **`sanitize.js` TIDAK dipakai di jalur laporan.** Pembuangan tanda baca itu milik field
 `kegiatan` di form MIS; laporan adalah PDF terpisah yang justru butuh tanda baca. Jangan
@@ -297,6 +330,7 @@ node github-commits.js 2026-08-10 2026-08-14      # rentang Senin-Jumat
 
 set -a; . /etc/sumopod.env; set +a
 node generate-kegiatan.js 2026-08-10        # teks kegiatan dari commit
+node generate-laporan.js --dry-run          # render PDF, TIDAK kirim
 node generate-laporan.js                    # laporan minggu berjalan -> PDF -> Telegram
 MINGGU_OVERRIDE=3 node generate-laporan.js  # minggu tertentu
 
@@ -393,9 +427,10 @@ wg-quick. Status unit bukan bukti route ada.
 
 ## Yang belum dikerjakan
 
-- **`project-knowledge.md` masih berisi konteks Zero One Group (CCR/GCBC).** Selama file ini
-  belum ditulis ulang untuk AIGRA EON, `generate-laporan.js` akan menghasilkan laporan yang
-  **salah total** walau pipeline-nya sehat. Ini penghalang terakhir sebelum laporan dipakai.
+- **Mutu isi laporan belum diaudit manusia.** Pipeline sudah terbukti jalan ujung-ke-ujung
+  (dry-run minggu 2: 3 section, 2 cuplikan, PDF 125 KB), tapi satu keterangan cuplikan sempat
+  merujuk migration 00004 untuk kolom `aktif` yang sebenarnya ada di 00005. Baca PDF-nya
+  sebelum dikirim.
 - **Belum ada timer untuk laporan mingguan.** Baru logbook harian yang terjadwal; laporan
   masih dipanggil manual tiap Jumat.
 - **Bot logbook belum punya `getUpdates`** — baru kirim satu arah, jadi jalur "tidak ada commit,
