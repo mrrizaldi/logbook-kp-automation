@@ -9,20 +9,43 @@ const cfg   = require('./config');
 const TOKEN   = cfg.TELEGRAM_TOKEN;
 const CHAT_ID = cfg.TELEGRAM_CHAT_ID;
 
-function sendMessage(text) {
+/**
+ * sendMessage(text, token?) — token defaults to the monitoring bot so existing
+ * callers keep working; submit-logbook.js passes TELEGRAM_LOGBOOK_TOKEN.
+ * Has a hard timeout: a hung notification must never hold up a submit.
+ */
+function sendMessage(text, token = TOKEN) {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify({ chat_id: CHAT_ID, text, parse_mode: 'HTML' });
     const req = https.request({
       hostname: 'api.telegram.org',
-      path: `/bot${TOKEN}/sendMessage`,
+      path: `/bot${token}/sendMessage`,
       method: 'POST',
+      timeout: 15000,
       headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) },
     }, res => {
       let d = ''; res.on('data', c => d += c);
-      res.on('end', () => resolve(d));
+      res.on('end', () => resolve({ status: res.statusCode, body: d }));
     });
+    req.on('timeout', () => req.destroy(new Error('timeout 15s ke api.telegram.org')));
     req.on('error', reject);
     req.write(body); req.end();
+  });
+}
+
+/** GET helper for getMe / getWebhookInfo. Never logs the token. */
+function api(method, token = TOKEN) {
+  return new Promise((resolve, reject) => {
+    const req = https.request({
+      hostname: 'api.telegram.org', path: `/bot${token}/${method}`,
+      method: 'GET', timeout: 15000,
+    }, res => {
+      let d = ''; res.on('data', c => d += c);
+      res.on('end', () => { try { resolve(JSON.parse(d)); } catch { resolve({ raw: d }); } });
+    });
+    req.on('timeout', () => req.destroy(new Error('timeout 15s ke api.telegram.org')));
+    req.on('error', reject);
+    req.end();
   });
 }
 
@@ -78,4 +101,4 @@ function sendAlert(script, step, error, extra = {}) {
   return sendMessage(lines.join('\n'));
 }
 
-module.exports = { sendMessage, sendDocument, sendAlert };
+module.exports = { sendMessage, sendDocument, sendAlert, api };

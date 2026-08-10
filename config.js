@@ -3,7 +3,8 @@
  * Copy .env.example → .env and fill in your values before running.
  */
 const path = require('path');
-require('dotenv').config({ path: path.join(__dirname, '.env') });
+// quiet: the dotenv v17 banner goes to stdout and corrupts anything that parses it.
+require('dotenv').config({ path: path.join(__dirname, '.env'), quiet: true });
 
 function required(key) {
   const val = process.env[key];
@@ -50,12 +51,19 @@ module.exports = {
 
   // Telegram bot
   TELEGRAM_TOKEN  : required('TELEGRAM_TOKEN'),
+  // Separate bot for the logbook, so monitoring's long-polling stays untouched.
+  TELEGRAM_LOGBOOK_TOKEN: process.env.TELEGRAM_LOGBOOK_TOKEN || '',
   TELEGRAM_CHAT_ID: required('TELEGRAM_CHAT_ID'),
 
-  // Chromium — auto-detected from ms-playwright cache, or set CHROMIUM_PATH
+  // Chromium — auto-detected from ms-playwright cache, or set CHROMIUM_PATH.
+  // Only generate-laporan.js and test-e2e.js still need a browser;
+  // submit-logbook.js is pure HTTP.
   CHROMIUM: findChromium(),
 
-  // Codex CLI binary path
+  // DEAD PATH, kept only so generate-laporan.js fails the way it already did.
+  // ~/.nvm was deleted, so this binary does not exist. That script has not been
+  // migrated to llm.js yet — see CLAUDE.md "Yang belum dikerjakan".
   CODEX_BIN: process.env.CODEX_BIN ||
     `${process.env.HOME}/.nvm/versions/node/v22.20.0/bin/codex`,
+
 };

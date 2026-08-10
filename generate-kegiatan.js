@@ -17,12 +17,9 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 require('dotenv').config({ path: path.join(__dirname, '.env'), quiet: true });
 const { askJson } = require('./llm');
+const { findForbiddenWords, normalise } = require('./sanitize');
 
 const log = (...a) => process.stderr.write(a.join(' ') + '\n');
-
-// Same list the server-side filter reacts to. A model slip here means a row
-// that silently never saves, so it is checked rather than trusted.
-const FORBIDDEN = /\b(select|insert|update|delete|drop|union)\b/i;
 
 const todayJakarta = () =>
   new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' });
@@ -56,8 +53,12 @@ function buildPrompt(commits) {
     '3. Jangan pakai karakter "&" — tulis "dan".',
     '4. Jelaskan apa yang dikerjakan dan tujuannya, bukan sekadar menerjemahkan pesan commit.',
     '5. Panjang 3 sampai 4 kalimat, tanpa daftar berpoin.',
-    '6. Seluruh jawaban harus 100% Bahasa Indonesia. Dilarang menyisipkan aksara',
-    '   Tionghoa, Jepang, atau Korea walau satu karakter.',
+    '6. Tulis KALIMAT PENDEK dan lugas. Server penyimpan membuang tanda baca,',
+    '   sehingga anak kalimat panjang berkoma akan menyatu dan sulit dibaca.',
+    '7. Hanya boleh memakai huruf, angka, spasi, dan tanda hubung. Dilarang',
+    '   memakai titik dua, kurung, tanda kutip, garis miring, dan persen.',
+    '8. Seluruh jawaban harus sepenuhnya Bahasa Indonesia. Dilarang menyisipkan',
+    '   aksara Tionghoa, Jepang, Korea, atau Kiril walau satu karakter.',
     '',
     'Balas JSON: {"kegiatan": "..."}',
   ].join('\n');
@@ -67,8 +68,8 @@ function buildPrompt(commits) {
 function validate(text) {
   if (typeof text !== 'string' || !text.trim()) throw new Error('Field "kegiatan" kosong');
   const t = text.trim();
-  const bad = [...t.matchAll(/\b(select|insert|update|delete|drop|union)\b/gi)].map(m => m[0]);
-  if (bad.length) throw new Error(`memuat kata terlarang: ${[...new Set(bad)].join(', ')}`);
+  const bad = findForbiddenWords(t);
+  if (bad.length) throw new Error(`memuat kata terlarang: ${bad.join(', ')}`);
   if (t.includes('&')) throw new Error('memuat karakter &');
   // MiniMax drops foreign words mid-sentence — seen both "penambahan字段" (CJK)
   // and "yang связывание data" (Cyrillic). Allow-list Latin instead of chasing
@@ -130,7 +131,9 @@ if (process.argv.includes('--self-test')) {
     'tanda baca, angka, dan persen tetap lolos');
   assert.ok(validate('Melakukan pembaruan pada modul pencatatan pembayaran agar setiap transaksi '
     + 'tercatat pada akun tujuan yang benar. Penyesuaian dilakukan pada lapisan basis data.'));
-  assert.ok(FORBIDDEN.test('drop table'));
+  assert.deepStrictEqual(findForbiddenWords('drop table'), ['drop']);
+  // What the model writes is not what the server stores; show the caller both.
+  assert.strictEqual(normalise('Perbaikan modul A, lalu B.').text, 'Perbaikan modul A lalu B');
   console.log('self-test OK');
 } else {
   main().catch(e => { log(`GAGAL: ${e.message}`); process.exit(1); });

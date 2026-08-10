@@ -20,6 +20,7 @@ const fs   = require('fs');
 const path = require('path');
 // quiet: dotenv v17 prints a banner on stdout, which would pollute the body dump.
 require('dotenv').config({ path: path.join(__dirname, '.env'), quiet: true });
+const { prepare } = require('./sanitize');
 
 const ORIGIN    = 'https://online.mis.pens.ac.id';
 const SHELL_URL = `${ORIGIN}/mEntry_Logbook_KP1.php`;
@@ -176,28 +177,8 @@ function todayJakarta() {
 }
 
 // ── Sanitising ────────────────────────────────────────────────────────────────
-/** Layer 1: reject, never auto-fix. Server drops such rows without an error. */
-function assertNoForbiddenWords(text) {
-  const hits = [...text.matchAll(/\b(select|insert|update|delete|drop|union)\b/gi)]
-    .map(m => m[0]);
-  if (hits.length) {
-    throw new Error(
-      `Kegiatan memuat kata yang bisa membuat data TIDAK TERSIMPAN (filter server-side): `
-      + `${[...new Set(hits)].join(', ')}. Tulis ulang kalimatnya.`);
-  }
-}
-
-/** Layer 2: quiet normalisation. Global & → dan; their JS only fixes the first. */
-function normalise(text) {
-  const out = text
-    .replace(/&/g, 'dan')
-    .replace(/[\r\n\t]+/g, ' ')
-    .replace(/ {2,}/g, ' ')
-    .trim();
-  if (!out) throw new Error('Kegiatan kosong');
-  if (out.length > 4000) throw new Error(`Kegiatan ${out.length} karakter, batas 4000`);
-  return out;
-}
+// Both layers live in sanitize.js, shared with generate-kegiatan.js so the
+// generator and the sender cannot drift apart on what the server accepts.
 
 // ── Body (order matters — mirrors simpan_data_logbook1 in absen.js) ───────────
 function buildBody(id, { tanggal, kegiatan, sid }) {
@@ -233,6 +214,47 @@ function dump(name, text) {
   return p;
 }
 
+// ── Notifikasi ────────────────────────────────────────────────────────────────
+// Its own bot (TELEGRAM_LOGBOOK_TOKEN), separate from the monitoring bot that
+// openclaw-monitor long-polls: sendMessage never conflicts, but getUpdates for
+// the planned ask-the-human flow would 409 against it.
+const esc = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+async function notify(text) {
+  const token = process.env.TELEGRAM_LOGBOOK_TOKEN;
+  if (!token) { log('  (TELEGRAM_LOGBOOK_TOKEN kosong — notifikasi dilewati)'); return; }
+  try {
+    const { sendMessage } = require('./telegram');
+    const r = await sendMessage(text, token);
+    log(`  notifikasi terkirim (HTTP ${r.status})`);
+  } catch (e) {
+    // A failed notification is not a failed submit.
+    log(`  notifikasi gagal, diabaikan: ${e.message}`);
+  }
+}
+
+const msgSukses = ({ tanggal, minggu, jamMulai, jamSelesai, nokplogbook, tersimpan }) =>
+  [`\u2705 <b>Logbook tersimpan</b>`,
+   `\u{1F4C5} ${esc(tanggal)} \u00b7 minggu ke-${minggu} \u00b7 ${esc(jamMulai)}-${esc(jamSelesai)}`,
+   `\u{1F517} nokplogbook: <code>${esc(nokplogbook || '?')}</code>`,
+   ``,
+   `<b>Teks yang TERSIMPAN di server</b> (tanda baca dibuang server):`,
+   esc(tersimpan)].join('\n');
+
+const msgSudahAda = ({ tanggal, minggu, tersimpan }) =>
+  [`\u2139\ufe0f <b>Logbook hari ini sudah ada</b>`,
+   `\u{1F4C5} ${esc(tanggal)} \u00b7 minggu ke-${minggu}`,
+   `Tidak melakukan apa-apa.`,
+   ``,
+   `<b>Entri yang sudah tersimpan:</b>`,
+   esc(tersimpan)].join('\n');
+
+const msgGagal = ({ langkah, error }) =>
+  [`\u274c <b>Logbook GAGAL</b>`,
+   `\u{1F4CD} Langkah: ${esc(langkah)}`,
+   `\u{1F6A8} ${esc(String(error).slice(0, 500))}`,
+   `\u{1F552} ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })}`].join('\n');
+
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function readKegiatan(args) {
   const inline = args.filter(a => !a.startsWith('--')).join(' ').trim();
@@ -243,16 +265,21 @@ async function readKegiatan(args) {
   return buf.trim();
 }
 
+let langkah = 'persiapan';
+
 async function main() {
   const args   = process.argv.slice(2);
   const dryRun = args.includes('--dry-run');
 
   const raw = await readKegiatan(args);
   if (!raw) throw new Error('Teks kegiatan kosong. Beri lewat argumen CLI atau stdin.');
-  assertNoForbiddenWords(raw);
-  const kegiatan = normalise(raw);
+  const clean = prepare(raw);              // throws on forbidden words
+  const kegiatan = clean.text;
+  if (clean.mapped.length)   log(`  dipetakan ke padanan aman: ${clean.mapped.join(' ')}`);
+  if (clean.stripped.length) log(`  karakter belum teruji, diganti spasi: ${clean.stripped.join(' ')}`);
   log(`Kegiatan OK (${kegiatan.length} karakter)`);
 
+  langkah = 'login CAS';
   log('1/5 CAS login');
   const casPage = await req(CAS_URL);
   const { fields, action } = casHiddenFields(casPage.text);
@@ -273,6 +300,7 @@ async function main() {
   }
   log(`  login OK → ${landed.url}`);
 
+  langkah = 'ambil minggu';
   log('2/5 Ambil nomor minggu dari server');
   const shell = await req(SHELL_URL, { referer: `${ORIGIN}/index.php` });
   const parsed = parseMinggu(shell.text);
@@ -285,6 +313,7 @@ async function main() {
   log(`  server: tahun=${parsed.tahun} semester=${parsed.semester} minggu=${parsed.minggu}`
       + (process.env.MINGGU_OVERRIDE ? `  → override ke ${minggu}` : ''));
 
+  langkah = 'ambil fragmen';
   log('3/5 Ambil fragmen minggu berjalan');
   const today = todayJakarta();
   const frag = await req(fragmentUrl(parsed, minggu, Math.random()), { referer: SHELL_URL });
@@ -308,8 +337,10 @@ async function main() {
   const entries = parseEntries(frag.text);
   log(`  ${entries.length} entri di minggu ${minggu}: `
       + (entries.map(e => e.tanggal).join(', ') || '(kosong)'));
-  if (entries.some(e => e.tanggal === today.table)) {
+  const sudah = entries.find(e => e.tanggal === today.table);
+  if (sudah) {
     log(`  sudah ada entri ${today.table} — tidak submit`);
+    await notify(msgSudahAda({ tanggal: today.table, minggu, tersimpan: sudah.kegiatan }));
     process.stdout.write('already submitted');
     process.exit(2);
   }
@@ -323,10 +354,12 @@ async function main() {
     process.exit(0);
   }
 
+  langkah = 'POST simpan';
   log(`5/5 POST ${AJAX_URL}`);
   const posted = await req(AJAX_URL, { method: 'POST', body, referer: SHELL_URL });
   log(`  respons POST diabaikan sesuai rancangan (dump: ${dump('post', posted.text)})`);
 
+  langkah = 'verifikasi';
   log('Verifikasi: GET ulang fragmen');
   const after = await req(fragmentUrl(id, minggu, Math.random()), { referer: SHELL_URL });
   const row = parseEntries(after.text).find(e => e.tanggal === today.table);
@@ -334,12 +367,15 @@ async function main() {
     throw new Error(`Entri ${today.table} tidak muncul setelah POST (dump: ${dump('verify', after.text)})`);
   }
   log(`  OK: ${JSON.stringify(row)}`);
+  const nok = (after.text.match(
+    new RegExp(`nokplogbook=(\\d+)[^>]*>[\\s\\S]{0,400}?${today.table}`)) || [])[1]
+    || (after.text.match(/nokplogbook=(\d+)/g) || []).pop()?.split('=')[1];
   process.stdout.write(`success: minggu ${minggu}`);
 
-  try {
-    const { sendMessage } = require('./telegram');
-    await sendMessage(`✅ Logbook minggu ${minggu} (${today.table}) tersimpan.\n\n<b>Kegiatan:</b>\n${kegiatan}`);
-  } catch (e) { log(`  (telegram gagal, diabaikan: ${e.message})`); }
+  await notify(msgSukses({
+    tanggal: today.table, minggu, jamMulai: row.jamMulai, jamSelesai: row.jamSelesai,
+    nokplogbook: nok, tersimpan: row.kegiatan,
+  }));
 }
 
 // ── Offline self-check for the parsing/sanitising logic ──────────────────────
@@ -366,11 +402,9 @@ function selfTest() {
   assert.strictEqual(rows[0].tanggal, '04-AUG-26');
   assert.strictEqual(rows[0].kegiatan, 'kerja & lapor');
 
-  assert.strictEqual(normalise(' a  &  b \n c\t d '), 'a dan b c d', 'ganti & global');
-  assert.throws(() => assertNoForbiddenWords('melakukan update modul'), /update/i);
-  assert.throws(() => assertNoForbiddenWords('SELECT data'), /select/i);
-  assert.doesNotThrow(() => assertNoForbiddenWords('memperbarui modul pengguna'));
-  assert.throws(() => normalise('x'.repeat(4001)), /4000/);
+  require('./sanitize').selfTest();
+  assert.throws(() => prepare('melakukan update modul'), /update/i);
+  assert.strictEqual(prepare('Satu hal, dua. Tiga.').text, 'Satu hal dua - Tiga');
 
   const idFrag = `<input type="hidden" name="kp_daftar" id="kp_daftar" value="7853" />
     <input type="hidden" name="mahasiswa" id="mahasiswa" value="23516" />
@@ -397,12 +431,18 @@ function selfTest() {
   console.log('self-test OK');
 }
 
-if (process.argv.includes('--self-test')) {
+// Exported so the three notification shapes can be exercised without a POST.
+module.exports = { msgSukses, msgSudahAda, msgGagal, notify };
+
+if (require.main !== module) {
+  // required as a module: expose helpers only, run nothing
+} else if (process.argv.includes('--self-test')) {
   selfTest();
 } else {
-  main().catch(e => {
-    log(`GAGAL: ${e.message}`);
+  main().catch(async e => {
+    log(`GAGAL di ${langkah}: ${e.message}`);
     process.stdout.write(`error: ${e.message}`);
+    await notify(msgGagal({ langkah, error: e.message }));
     process.exit(1);
   });
 }

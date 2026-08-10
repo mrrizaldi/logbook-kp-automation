@@ -1,206 +1,302 @@
 # CLAUDE.md — online-mis-automation
 
-## What this project is
+Terakhir diperbarui: 10 Agustus 2026 (periode KP baru, setelah rework klien HTTP).
 
-Automation for PENS KP (Kerja Praktik) at online.mis.pens.ac.id.
+## Apa ini
 
-- **Daily Mon-Fri 19:00**: submit logbook via Playwright (`submit-logbook.js`)
-- **Friday**: generate laporan mingguan PDF → send to Telegram (`generate-laporan.js`)
-- **All results**: notified via Telegram bot `@monitoring_aldi23_bot`
+Automasi KP (Kerja Praktek) PENS di online.mis.pens.ac.id.
 
----
+- **Logbook harian**: `submit-logbook.js` — klien HTTP murni, **tanpa browser**
+- **Laporan mingguan**: `generate-laporan.js` — **BELUM di-rework, saat ini rusak** (lihat bagian akhir)
+- **Notifikasi**: bot Telegram `@logbook_autobot` (khusus logbook, terpisah dari bot monitoring)
 
-## Server Access
-
-All scripts run on server **192.168.31.221**. Access via SSH MCP (`.mcp.json` in this dir).
-
-- Read/exec: `mcp__ssh-mcp__exec`
-- Sudo ops: `mcp__ssh-mcp__sudo-exec`
-- Scripts dir: `~/dev/online-mis-automation/`
+Periode berjalan: **3 Agustus – 23 Oktober 2026**, tahun ajaran 2026/2027, semester 1 (Ganjil),
+minggu 1–12, tempat KP **PT AIGRA EON INDONESIA**.
 
 ---
 
-## Common Tasks
+## Server
 
-### Test logbook submission
+Semua skrip jalan di **192.168.31.221**, akses lewat SSH MCP (`.mcp.json`).
+Direktori: `~/dev/online-mis-automation/`.
+
+`sudo` lewat MCP **tidak bisa** — minta password, tidak ada NOPASSWD. Perubahan yang butuh
+root harus dijalankan manusia di shell server.
+
+---
+
+## Alur logbook (HTTP, tanpa browser sama sekali)
+
+Playwright sudah dibuang dari jalur ini. Node 26 punya `fetch` bawaan; dependensi hanya `dotenv`.
+
+```
+1. GET  https://login.pens.ac.id/cas/login?service=<MIS index>
+        → ambil semua hidden field di <form id="fm1"> (saat ini: lt, _eventId)
+2. POST hidden field + username + password ke action form itu
+        → ikuti redirect MANUAL, mendarat di .../index.php?Login=1&halAwal=1
+3. GET  https://online.mis.pens.ac.id/mEntry_Logbook_KP1.php
+        → nomor minggu dari <body onload="showEntry_Logbook_KP1(2026, 1, N)">
+4. GET  https://online.mis.pens.ac.id/entry_logbook_kp1.php
+             ?valTahun=&valSemester=&valMinggu=N&sid=<acak>
+        → fragmen: identitas form, dropdown matakuliah, dan tabel entri
+5. POST ke URL YANG SAMA (entry_logbook_kp1.php),
+        application/x-www-form-urlencoded, urutan parameter WAJIB:
+        valnrpMahasiswa, valTahun, valSemester, Simpan=1, valMinggu, tanggal,
+        jam_mulai, jam_selesai, kegiatan, sesuai_kuliah, matakuliah,
+        kp_daftar, mahasiswa, Setuju=1, sid
+6. GET  fragmen lagi → verifikasi baris bertanggal hari ini muncul
+```
+
+**Cookie jar wajib manual.** `redirect: 'follow'` membuang `Set-Cookie` di hop perantara,
+dan login CAS akan gagal dengan gejala yang mirip "password salah". Pakai
+`redirect: 'manual'` lalu panen cookie tiap hop.
+
+**Respons POST tidak dibaca.** `stateChanged()` di `absen.js` memasang ulang
+`onreadystatechange` di dalam handler-nya sendiri, jadi perilaku browser bukan acuan.
+Keberhasilan HANYA ditentukan oleh GET verifikasi.
+
+---
+
+## Nilai form: di-scrape, bukan dari .env
+
+`.env` **BUKAN** lagi sumber untuk `valTahun`, `valSemester`, `valMinggu`, `kp_daftar`,
+`mahasiswa`, `nrp`. Semua diambil dari halaman tiap run:
+
+| Nilai | Sumber |
+|---|---|
+| `valMinggu` | `onload="showEntry_Logbook_KP1(2026, 1, N)"` di halaman shell |
+| `nrp`, `valTahun`, `valSemester` | `onClick="simpan_data_logbook1(nrp,tahun,semester,minggu)"` di fragmen |
+| `kp_daftar`, `mahasiswa` | `<input type="hidden">` di fragmen |
+| `matakuliah` | konstanta di `submit-logbook.js`, divalidasi ada di dropdown |
+
+**Kenapa:** `.env` masih menyimpan `TAHUN=2025`, `KP_SEMESTER=2`, `MATAKULIAH_ID=204693`
+dari periode lalu. Pola `process.env.X || default` membuat nilai basi itu menang, dan
+run pertama benar-benar menarik fragmen minggu 2 **Desember 2025** — cek idempotensi jadi
+membandingkan hari ini dengan tabel periode lalu. Jangan kembalikan pola itu.
+
+Matakuliah periode ini: `204725` (TI045101 - Pengembangan Perangkat Lunak berbasis Agile).
+
+---
+
+## Idempotensi: dari server, bukan file lokal
+
+`.last-submitted` **sudah dihapus** beserta `retry-logbook.js` yang membacanya.
+
+Cek sekarang: GET fragmen minggu berjalan, parse baris `<tr>`, kolom **ke-2** adalah tanggal
+format **`DD-MON-YY` huruf besar Inggris** (`04-AUG-26`). Bandingkan dengan hari ini di WIB.
+Kalau sudah ada → exit 2, tidak submit.
+
+- Nama bulan **hardcode** array Inggris. Jangan `toLocaleDateString` untuk nama bulan.
+- Parser menyaring baris berdasarkan **bentuk** (≥6 `<td>` + kolom 2 cocok pola tanggal),
+  bukan indeks — supaya tidak bisa digeser oleh isi tak terduga.
+
+---
+
+## Server MEMBUANG karakter dari teks kegiatan
+
+Diukur dari 35 entri tersimpan (33 periode lalu + 2 periode ini). Panjang teks tidak berubah,
+jadi karakter **diganti spasi**, bukan dihapus.
+
+| Karakter | Nasib |
+|---|---|
+| `A-Z a-z 0-9` spasi `-` | selamat |
+| `,` `.` `:` `"` `(` `)` | diganti spasi |
+| `;` `/` `%` `'` `!` `?` `=` `#` `@` `_` `+` | belum pernah terkirim — **UNKNOWN** |
+
+Bukti: `og:image` tersimpan jadi `og image`; `"Coming Soon"` jadi ` Coming Soon `;
+kalimat hari ini `nonaktif,` jadi `nonaktif ` (spasi ganda).
+
+`sanitize.js` memetakan ini sebelum kirim, dipakai bersama oleh generator dan pengirim:
+`.`→` - ` (tanda hubung selamat, jadi batas kalimat tetap terlihat), `,` `;` `:`→spasi,
+`&`→` dan ` (SEMUA, bukan yang pertama saja), `%`→` persen`, kutip dihapus, kurung→spasi.
+Karakter di luar daftar aman diganti spasi **dan dilaporkan ke log**, tidak diam-diam.
+
+Peringatan di halaman soal SELECT/INSERT/UPDATE/DELETE itu **filter sisi server** — tidak ada
+jejaknya di `absen.js`. Efeknya baris **tidak tersimpan tanpa pesan error**. `sanitize.js`
+menolak (bukan memperbaiki) teks yang memuat `select|insert|update|delete|drop|union`.
+Kata "update" lumrah di tulisan teknis Indonesia — pakai pembaruan/penyesuaian/penambahan.
+
+---
+
+## Sumber commit: GitHub, bukan GitLab
+
+GitLab Zero One Group **sudah dicabut** — `GITLAB_URL` dan `GITLAB_TOKEN` dikosongkan di `.env`
+supaya tidak menarik commit perusahaan lama ke logbook AIGRA EON.
+
+`github-commits.js` pakai `gh api` (auth dari `~/.config/gh/hosts.yml`, tidak ada token di `.env`).
+
+**Menyapu SEMUA branch, bukan hanya default.** Endpoint `/commits` default-nya branch utama;
+kerja harian biasanya duduk di branch yang belum di-merge. Pernah kejadian: hanya `main` yang
+dibaca, dan **separuh kerja hari itu tidak terlihat** — yang muncul cuma squash PR.
+
+Squash merge di `main` tampil sebagai subjek asli + ` (#6)`, jadi dedup memakai kunci yang
+membuang sufiks `(#N)` supaya tidak dihitung dua kali.
+
+Jendela waktu **`+07:00` eksplisit di kedua ujung**, jangan `toISOString()`:
+
+```
+since = <YYYY-MM-DD>T00:00:00+07:00
+until = <YYYY-MM-DD>T23:59:59+07:00
+```
+
+---
+
+## LLM: Sumopod HTTP via llm.js
+
+Claude CLI dan Codex CLI **sudah tidak dipakai** di jalur kegiatan — `~/.nvm` dihapus,
+jadi `~/.nvm/versions/node/v22.20.0/bin/{claude,codex}` dua-duanya path mati.
+
+`llm.js` → `POST https://ai.sumopod.com/v1/chat/completions`, model **`MiniMax-M2.7-highspeed`**.
+
+- `max_tokens: 2000` **minimal**. Token reasoning ikut dipotong `max_tokens`; pernah kena
+  `finish_reason: "length"` pada 200 token untuk jawaban sebaris.
+- `response_format: { type: "json_object" }` **saja**. **JANGAN `json_schema`** — MiniMax balas
+  200 dengan JSON valid tapi mengabaikan schema diam-diam. Validasi sendiri di sisi kita.
+- `finish_reason === "length"` → throw, jangan pakai hasil terpotong.
+- Timeout 120s, retry 1x untuk network error / 5xx / 429.
+
+**Cacat model yang sudah tertangkap dan harus tetap dijaga:**
+1. Membungkus jawaban dalam pagar ` ```json ` walau `json_object` — dilucuti di `llm.js`.
+2. Menyisipkan aksara CJK (`penambahan字段`) dan Kiril (`yang связывание data`).
+   Validator memakai **allow-list Latin**, bukan blokir per-skrip.
+3. Memakai kata terlarang server dari pesan commit.
+
+Kunci API ada di **`/etc/sumopod.env`** (`640 root:mrrizaldi`), bukan di `.env` repo.
+Dibaca lewat `set -a; . /etc/sumopod.env; set +a` atau `EnvironmentFile=` kalau nanti systemd.
+
+---
+
+## Notifikasi Telegram
+
+Dua bot, sengaja dipisah:
+
+| Bot | Token | Dipakai |
+|---|---|---|
+| `@monitoring_aldi23_bot` | `TELEGRAM_TOKEN` | script lama + `openclaw-monitor` (long-polling) |
+| `@logbook_autobot` (id 8645092669) | `TELEGRAM_LOGBOOK_TOKEN` | `submit-logbook.js` |
+
+**Kenapa dipisah:** `openclaw-monitor` (pm2, `~/.openclaw/monitoring/detector`) memanggil
+`bot.start()` grammY = long-polling `getUpdates` pada bot monitoring. `sendMessage` tidak pernah
+bentrok, tapi begitu bot logbook perlu `getUpdates` untuk tanya-jawab, menumpang token lama =
+**HTTP 409** dan salah satu mati diam-diam.
+
+`telegram.js`: `sendMessage(text, token)` — token parameter, default bot lama supaya pemanggil
+lama tidak berubah. Timeout 15s. **Notifikasi gagal ≠ submit gagal**; urutannya selalu
+submit → verifikasi → baru notifikasi.
+
+Tiga bentuk: SUKSES (tanggal, minggu, jam, `nokplogbook`, dan **teks hasil GET verifikasi** —
+bukan yang dikirim, supaya efek pembuangan tanda baca langsung terlihat), SUDAH ADA, GAGAL
+(langkah mana + error).
+
+---
+
+## Perintah
 
 ```bash
-node ~/dev/online-mis-automation/submit-logbook.js
-# stdout: "success: minggu N" | "already submitted" | "error: ..."
-# stderr: step-by-step progress
-# Screenshot saved: logbook-YYYY-MM-DD.png (or logbook-error-*.png on failure)
-# Telegram: notified on all 3 outcomes
+cd ~/dev/online-mis-automation
+
+node submit-logbook.js --self-test          # offline, tanpa jaringan
+node submit-logbook.js --dry-run "teks"     # sampai rakit body, TIDAK mengirim
+node submit-logbook.js "teks"               # kirim sungguhan
+echo "teks" | node submit-logbook.js        # teks dari stdin
+MINGGU_OVERRIDE=3 node submit-logbook.js "teks"   # isi minggu terlewat
+
+node github-commits.js 2026-08-10           # JSON commit hari itu
+set -a; . /etc/sumopod.env; set +a
+node generate-kegiatan.js 2026-08-10        # teks kegiatan dari commit
 ```
 
-### Generate laporan (current week)
+Exit code `submit-logbook.js`: **0** sukses · **1** error · **2** entri hari ini sudah ada ·
+`generate-kegiatan.js` **3** = tidak ada commit hari ini (bukan error — sinyal untuk bertanya
+ke manusia; tidak ada template karangan).
+
+---
+
+## Berkas
+
+| Path | Isi |
+|---|---|
+| `submit-logbook.js` | klien HTTP logbook, tanpa browser |
+| `sanitize.js` | dua lapis: tolak kata terlarang, petakan karakter tak aman |
+| `github-commits.js` | commit hari ini via `gh api`, semua branch |
+| `generate-kegiatan.js` | commit → teks kegiatan lewat `llm.js` |
+| `llm.js` | helper Sumopod, dipakai bersama |
+| `telegram.js` | `sendMessage(text, token)`, `sendDocument`, `sendAlert`, `api` |
+| `config.js` | dotenv `quiet: true`; masih melayani `generate-laporan.js` |
+| `generate-laporan.js` | **rusak, belum di-rework** |
+| `/etc/sumopod.env` | kunci Sumopod, di luar repo |
+
+---
+
+## Jaringan
+
+Server punya WireGuard (`wg0`) yang merutekan semua trafik lewat VPS 129.212.229.83.
+PENS MIS (202.9.85.72) memblokir IP VPS itu.
+
+`pens-route.service` + **`pens-route.timer`** memasang route bypass.
+
+- **`RemainAfterExit` sudah DIHAPUS.** Kalau dikembalikan, unit akan tetap `active (exited)`
+  dan `systemctl start` dari timer jadi no-op — timer terdaftar rapi tapi route tidak pernah
+  dipasang ulang.
+- **`ExecStop` sudah DIHAPUS.** Yang lama gagal (`RTNETLINK answers: No such process`) dan
+  membuat unit masuk state failed.
+- Timer: `OnBootSec=1min`, `OnUnitActiveSec=2min`. Konsekuensi: journal dapat satu entri tiap
+  2 menit. Kalau terlalu berisik, naikkan ke 5min.
+- `/usr/local/sbin/pens-route.sh` memilih gateway dinamis: enp3s0/192.168.31.1 dulu, lalu
+  wlp2s0/192.168.18.1. Penentunya **curl nyata ke MIS setelah route dipasang**, bukan ping ke
+  gateway — link UP dengan uplink mati tetap membalas ping.
+- Dua target dipertahankan: `202.9.85.72/32` (MIS) dan `108.136.227.2/32` (AWS Jakarta,
+  ada konsumen lain).
+
+### Assertion yang benar
 
 ```bash
-node ~/dev/online-mis-automation/generate-laporan.js
-# stdout: absolute path to generated PDF
-# stderr: minggu N, commits count, sections count, code snippets count
-# Telegram: PDF sent automatically after generation
+ip route get 202.9.85.72     # HARUS dev enp3s0 atau wlp2s0, BUKAN wg0
 ```
 
-### Generate laporan (specific week override)
+**JANGAN pakai `systemctl is-active pens-route`.** Unit itu pernah lapor `active` + 
+`Result=success` selama sebulan (start 9 Juli) sementara route-nya sudah tersapu restart
+wg-quick. Status unit bukan bukti route ada.
 
-```bash
-MINGGU_OVERRIDE=20 node ~/dev/online-mis-automation/generate-laporan.js
-# Generates for week 20 (Apr 27 – May 1) regardless of current date
-# Safe: cron never sets MINGGU_OVERRIDE, so automation unaffected
-```
-
-### Check cron run logs
-
-```bash
-ls -lt ~/.openclaw/cron/runs/ | head -5
-cat ~/.openclaw/cron/runs/<id>.jsonl | python3 -c "import sys,json; [print(json.dumps(json.loads(l),indent=2)) for l in sys.stdin]"
-```
-
-### Check gateway + OpenClaw status
-
-```bash
-~/.nvm/versions/node/v22.20.0/bin/openclaw status
-systemctl --user status openclaw-gateway
-```
-
-### Restart gateway (after openclaw npm update)
-
-```bash
-systemctl --user restart openclaw-gateway
-```
-
-### Verify PENS network route
-
-```bash
-ip route show | grep 202.9.85.72   # must exist
-curl -o /dev/null -w "%{http_code}" https://online.mis.pens.ac.id/   # must return 200
-```
+`openclaw-wan-failover.service` mengurus **policy rule 32765**; `pens-route` mengurus
+**route /32 di tabel main**. Objek berbeda, jangan sampai saling timpa.
 
 ---
 
-## Key File Paths (server)
+## Gotcha
 
-| Path | Purpose |
-|------|---------|
-| `~/dev/online-mis-automation/submit-logbook.js` | Playwright logbook submission |
-| `~/dev/online-mis-automation/.last-submitted` | Idempotency state — stores last submission date (YYYY-MM-DD WIB); prevents duplicate entries when script retried |
-| `~/dev/online-mis-automation/generate-laporan.js` | Weekly report PDF generator |
-| `~/dev/online-mis-automation/generate-kegiatan.js` | Daily kegiatan text via Claude CLI |
-| `~/dev/online-mis-automation/telegram.js` | Telegram notification helper |
-| `~/dev/online-mis-automation/project-knowledge.md` | CCR project context for Claude |
-| `~/.openclaw/openclaw.json` | OpenClaw config |
-| `~/.openclaw/.env` | Env vars (OPENAI_API_KEY unused but present) |
-| `~/.claude/.credentials.json` | Claude Code + Claude CLI auth |
-| `~/.openclaw/cron/runs/` | Cron run logs |
-| `/etc/systemd/system/pens-route.service` | WireGuard bypass route |
-| `/home/mrrizaldi/.cache/ms-playwright/chromium_headless_shell-1217/.../chrome-headless-shell` | Chromium binary |
-
----
-
-## LLM Usage
-
-**All LLM calls now use Claude CLI — GPT/OpenAI fully removed.**
-
-| Script | LLM | Purpose |
-|--------|-----|---------|
-| `generate-laporan.js` | `claude-sonnet-4-6` via CLI | Generate rich multi-section report JSON |
-| `generate-kegiatan.js` | `claude-sonnet-4-6` via CLI | Generate daily kegiatan text from commits |
-| `submit-logbook.js` | None | Pure Playwright automation |
-
-Claude CLI invocation pattern:
-```javascript
-const { spawnSync } = require('child_process');
-const bin = `${process.env.HOME}/.nvm/versions/node/v22.20.0/bin/claude`;
-const res = spawnSync(bin, [
-  '--print', '--model', 'claude-sonnet-4-6',
-  '--output-format', 'json', '--no-session-persistence',
-  prompt,
-], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 180000 });
-const envelope = JSON.parse(res.stdout); // envelope.result = Claude's response text
-```
+1. **Setiap fragmen SELALU diawali `<script>alert('Hapus Data Gagal')</script>`** — bahkan pada
+   GET polos tanpa parameter hapus apa pun, di semua minggu. Itu bug server. **Abaikan**, jangan
+   dijadikan sinyal apa pun.
+2. **Regex minggu harus toleran spasi**: `showEntry_Logbook_KP1(2026, 1, 2)` ada spasi setelah
+   koma. Pola `\d+,\d+,\d+` mengembalikan null diam-diam. Kalau parsing gagal → berhenti,
+   jangan fallback ke hitung tanggal.
+3. **Tiga format tanggal dalam satu fragmen**: hidden `2026-08-10`, label kalender `10-08-2026`,
+   tabel `04-AUG-26`. Yang dikirim ke server adalah bentuk `YYYY-MM-DD`.
+4. **Body POST dirakit browser tanpa encoding** (konkatenasi mentah). Kita pakai
+   `URLSearchParams` — encoding benar — tapi **urutan parameter dipertahankan persis**.
+5. **Tombol hapus muncul dengan aturan waktu**: entri 10-AUG-26 punya
+   `hapus_data_logbook(...,594409)`, entri 04-AUG-26 kolom hapusnya kosong. Aturan pastinya
+   belum diketahui. **Jangan panggil fungsi itu.**
+6. **dotenv v17 mencetak banner ke stdout.** Semua `require('dotenv').config()` wajib
+   `{ quiet: true }`, kalau tidak stdout yang di-parse jadi kotor.
+7. **`npm` global rusak**: `/usr/bin/npm` menunjuk `~/.nvm` yang sudah dihapus. Yang hidup ada di
+   `~/.proto/tools/node/26.4.0/bin/npm`. `node` sendiri v26.4.0 dan normal.
+8. **Radio `sesuai_kuliah` tidak memicu apa-apa.** Dropdown matakuliah sudah terisi saat fragmen
+   dirender; tidak perlu menunggu AJAX (skrip lama menunggu 1500ms tanpa alasan). Nilai:
+   Ya=1, Tidak=2. Kalau Tidak, `matakuliah` boleh kosong.
 
 ---
 
-## Telegram Notifications
+## Yang belum dikerjakan
 
-Bot: `@monitoring_aldi23_bot` (token in `telegram.js`)
-Chat ID: `1172022947` (Raf Rzld / @rzldraf23)
-
-| Event | Message |
-|-------|---------|
-| Logbook success | ✅ Logbook minggu N berhasil dikumpulkan! |
-| Logbook already submitted | ℹ️ Logbook minggu N sudah dikumpulkan sebelumnya. |
-| Logbook error | ❌ Logbook error: ... |
-| Laporan generated | 📄 PDF sent as document |
-
-Helper: `telegram.js` exports `sendMessage(text)` and `sendDocument(filePath, caption)`.
-
----
-
-## Laporan Format (generate-laporan.js)
-
-Rich multi-section PDF generated via Claude + Playwright:
-- **Cover** (full-bleed A4, page 1)
-- **Ringkasan** — 3-4 kalimat eksekutif
-- **1. Latar Belakang Teknis** — 2 paragraf + **Tabel perbandingan** sebelum/sesudah
-- **2-4. Technical sections** — masing-masing dengan **code snippet TypeScript** (2 dari 3 section wajib ada)
-- **Hasil dan Dampak** — 4 bullet konkret menyebut nama modul
-- **Penutup** — 2 paragraf
-- **Margin**: 2.54cm semua sisi via CSS `@page` (cover pakai `@page :first { margin: 0 }`)
-- **Mermaid diagram**: opsional, dimuat via CDN jika Claude generate `arsitekturDiagram`
-
----
-
-## Week Calculation
-
-```javascript
-const KP_START = new Date('2025-12-15T00:00:00+07:00'); // WIB midnight — WAJIB pakai +07:00
-// Formula: Math.floor(diff_weeks) + 1 — BUKAN Math.ceil (salah 1 minggu di batas tepat)
-const minggu = Math.min(Math.floor((monday - KP_START) / (7 * 86400000)) + 1, 24);
-```
-
-`MINGGU_OVERRIDE=N` env var overrides both `getMinggu()` and `getWeekBounds()` di semua script.
-
----
-
-## Project Knowledge (CCR)
-
-`project-knowledge.md` berisi konteks proyek CCR (GCBC Catalyc Capital Repository):
-- Tech stack, modul, domain terminology, window status lifecycle
-- Di-load di `generate-laporan.js` dan di-inject ke Claude prompt
-- Update file ini jika ada perubahan besar di proyek CCR
-
----
-
-## Gotchas
-
-1. **`browser.noSandbox`** must be at `browser` level, NOT inside `browser.profiles.<name>`
-2. **After `npm install -g openclaw`**, always restart gateway or agent will fail with stale module error
-3. **CAS login check**: use `waitForURL('**/online.mis.pens.ac.id/**')` — the `service=` param contains the MIS domain, causing false positive on URL string match
-4. **Submit button** is `input[name="Button"]` type=button (JS-driven) — handle dialog + `waitForNavigation` with `.catch(() => null)`
-5. **`generate-kegiatan.js` output** may have dotenv noise lines starting with `◇` — filter them before passing to form
-10. **`mEntry_Logbook_KP1.php` is a multi-entry form** — it never shows "already submitted" text, so the body-text check is unreliable. A local `.last-submitted` state file (written on success, read on startup) prevents duplicate entries when the OpenClaw agent retries the script.
-6. **Claude CLI `--bare` mode** requires `ANTHROPIC_API_KEY` — do NOT use `--bare`, use regular mode which reads `~/.claude/.credentials.json`
-7. **Claude CLI timeout**: `generate-laporan.js` uses 180s timeout (Claude takes ~30-60s for rich report)
-8. **WireGuard VPN blocks PENS** — `pens-route.service` must be running; verify with `ip route show | grep 202.9.85.72`
-9. **KP_START timezone**: must use `new Date('2025-12-15T00:00:00+07:00')` — plain `new Date('2025-12-15')` is UTC midnight, causes off-by-1-week bug at exact week boundaries
-
----
-
-## OpenClaw Model
-
-`claude-cli/claude-sonnet-4-6` — uses `~/.claude/.credentials.json`, NOT an API key.
-
-If credentials expire:
-
-```bash
-scp ~/.claude/.credentials.json server:~/.claude/.credentials.json
-```
-
----
-
-## Network
-
-Server `wg0` VPN routes all traffic via VPS 129.212.229.83.
-PENS MIS (202.9.85.72) blocks that VPS IP.
-`pens-route.service` (systemd, enabled) adds bypass route via `192.168.31.1 dev enp3s0`.
+- **`generate-laporan.js` rusak.** Masih memanggil `cfg.CODEX_BIN` (path `~/.nvm` yang sudah
+  tidak ada), masih memakai GitLab (`GITLAB_URL` kini kosong), masih memakai Playwright, dan
+  masih menghitung minggu dari `KP_START` (`2025-12-15`, periode lalu). Belum dimigrasikan ke
+  `llm.js` + `github-commits.js`.
+- **`test-e2e.js`** masih menguji alur Playwright yang sudah tidak ada.
+- **`.env` masih memuat `TAHUN`, `KP_SEMESTER`, `KP_START`, `MATAKULIAH_ID`.** Jangan dihapus
+  dulu: `generate-laporan.js` lewat `config.js` masih membacanya. `submit-logbook.js`
+  mengabaikan semuanya.
+- **Belum ada cron/timer untuk logbook.** Dijalankan manual.
+- **Bot logbook belum punya `getUpdates`** — baru kirim satu arah.
