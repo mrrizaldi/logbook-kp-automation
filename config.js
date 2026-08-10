@@ -55,7 +55,7 @@ module.exports = {
   // Chromium — auto-detected from ms-playwright cache, or set CHROMIUM_PATH
   CHROMIUM: findChromium(),
 
-  // Claude CLI binary path
-  CLAUDE_BIN: process.env.CLAUDE_BIN ||
-    `${process.env.HOME}/.nvm/versions/node/v22.20.0/bin/claude`,
+  // Codex CLI binary path
+  CODEX_BIN: process.env.CODEX_BIN ||
+    `${process.env.HOME}/.nvm/versions/node/v22.20.0/bin/codex`,
 };

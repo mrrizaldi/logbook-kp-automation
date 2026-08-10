@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /**
  * Generate Laporan Mingguan KP PDF
- * Uses Claude CLI for report generation (no API key needed — reads ~/.claude/.credentials.json)
+ * Uses Codex CLI (gpt-5.5) for report generation via ChatGPT auth
  */
 
 const https  = require('https');
@@ -10,7 +10,7 @@ const path   = require('path');
 const { chromium } = require('playwright-core');
 const { spawnSync } = require('child_process');
 const cfg    = require('./config');
-const { sendDocument } = require('./telegram');
+const { sendDocument, sendAlert } = require('./telegram');
 
 // ── Config ────────────────────────────────────────────────────────────────────
 const GITLAB_URL   = cfg.GITLAB_URL;
@@ -81,20 +81,31 @@ function hl(raw) {
     .replace(/(\/\/[^\n]*)/g, '<span class="cmt">$1</span>');
 }
 
-// ── Claude CLI ────────────────────────────────────────────────────────────────
-function callClaude(prompt) {
-  const bin = cfg.CLAUDE_BIN;
-  const res = spawnSync(bin, [
-    '--print', '--model', 'claude-sonnet-4-6',
-    '--output-format', 'json', '--no-session-persistence',
-    prompt,
+// ── Codex CLI ─────────────────────────────────────────────────────────────────
+function callCodex(prompt) {
+  const res = spawnSync(cfg.CODEX_BIN, [
+    'exec', '--json', '--ephemeral', '--skip-git-repo-check',
+    '-m', 'gpt-5.5', prompt,
   ], { encoding: 'utf8', maxBuffer: 20 * 1024 * 1024, timeout: 180000 });
 
-  if (res.status !== 0) throw new Error(res.stderr || 'Claude CLI failed');
-  const envelope = JSON.parse(res.stdout);
-  if (envelope.is_error) throw new Error(envelope.result || 'Claude error');
-  const raw = envelope.result.replace(/^```(?:json)?\n?/m, '').replace(/\n?```$/m, '').trim();
+  const text = parseCodexOutput(res);
+  if (!text) throw new Error('Codex CLI returned no output');
+  const raw = text.replace(/^\`\`\`(?:json)?\n?/m, '').replace(/\n?\`\`\`$/m, '').trim();
   return JSON.parse(raw);
+}
+
+function parseCodexOutput(res) {
+  if (!res.stdout) return null;
+  const lines = res.stdout.trim().split('\n');
+  for (const line of lines) {
+    try {
+      const obj = JSON.parse(line);
+      if (obj.type === 'item.completed' && obj.item && obj.item.text) {
+        return obj.item.text.trim();
+      }
+    } catch {}
+  }
+  return null;
 }
 
 // ── GitLab ────────────────────────────────────────────────────────────────────
@@ -130,7 +141,7 @@ async function getWeekCommits() {
   return commits;
 }
 
-// ── Report generation via Claude ──────────────────────────────────────────────
+// ── Report generation via Codex ──────────────────────────────────────────────
 async function generateReport(commits, minggu, monday, friday) {
   const commitList = commits.length > 0
     ? commits.map(c => `- [${c.project}] ${c.message}`).join('\n')
@@ -208,7 +219,7 @@ JSON schema yang WAJIB diikuti:
 6. penutup: 2 paragraf dipisah dengan \\n\\n
 7. Bahasa Indonesia formal dan teknis — jangan menyebut hash commit atau nama branch`;
 
-  return callClaude(prompt);
+  return callCodex(prompt);
 }
 
 // ── HTML builder ──────────────────────────────────────────────────────────────
@@ -361,7 +372,7 @@ ul li{margin-bottom:.4em;line-height:1.5;}
   <div class="content-title">
     <h1>Laporan Mingguan Kerja Praktek</h1>
     <h1>${fmtDate(monday)} &ndash; ${fmtDate(friday)}</h1>
-    <div class="author">Rafi</div>
+    <div class="author">${STUDENT.nama}</div>
     <div class="compiled">Disusun pada ${fmtDate(today)}</div>
   </div>
 
@@ -422,28 +433,41 @@ async function generatePDF(html, minggu, hasMermaid) {
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 async function main() {
-  const minggu = getMinggu();
-  const { monday, friday } = getWeekBounds();
-  process.stderr.write(`Laporan minggu ${minggu}: ${fmtDate(monday)} – ${fmtDate(friday)}\n`);
+  let currentStep = 'Init';
+  try {
+    currentStep = 'Hitung minggu';
+    const minggu = getMinggu();
+    const { monday, friday } = getWeekBounds();
+    process.stderr.write(`Laporan minggu ${minggu}: ${fmtDate(monday)} – ${fmtDate(friday)}\n`);
 
-  const commits = await getWeekCommits();
-  process.stderr.write(`Commits: ${commits.length}\n`);
+    currentStep = 'Fetch GitLab commits';
+    const commits = await getWeekCommits();
+    process.stderr.write(`Commits: ${commits.length}\n`);
 
-  process.stderr.write('Calling Claude...\n');
-  const report   = await generateReport(commits, minggu, monday, friday);
-  const hasMermaid = !!(report.arsitekturDiagram &&
-    typeof report.arsitekturDiagram === 'string' &&
-    report.arsitekturDiagram.trim().length > 15);
-  process.stderr.write(`Sections: ${(report.sections||[]).length} | Code snippets: ${(report.sections||[]).filter(s=>s.cuplikanKode).length} | Mermaid: ${hasMermaid}\n`);
+    currentStep = 'Codex CLI generate report';
+    process.stderr.write('Calling Codex...\n');
+    const report   = await generateReport(commits, minggu, monday, friday);
+    const hasMermaid = !!(report.arsitekturDiagram &&
+      typeof report.arsitekturDiagram === 'string' &&
+      report.arsitekturDiagram.trim().length > 15);
+    process.stderr.write(`Sections: ${(report.sections||[]).length} | Code snippets: ${(report.sections||[]).filter(s=>s.cuplikanKode).length} | Mermaid: ${hasMermaid}\n`);
 
-  const html    = buildHTML(report, minggu, monday, friday, hasMermaid);
-  const pdfPath = await generatePDF(html, minggu, hasMermaid);
+    currentStep = 'Build HTML';
+    const html = buildHTML(report, minggu, monday, friday, hasMermaid);
 
-  process.stdout.write(pdfPath);
-  await sendDocument(pdfPath, `\u{1F4C4} Laporan Mingguan KP \u2014 Minggu ${minggu}`).catch(() => {});
+    currentStep = 'Generate PDF (Chromium)';
+    const pdfPath = await generatePDF(html, minggu, hasMermaid);
+
+    currentStep = 'Send to Telegram';
+    process.stdout.write(pdfPath);
+    await sendDocument(pdfPath, `\u{1F4C4} Laporan Mingguan KP \u2014 Minggu ${minggu}`);
+  } catch (err) {
+    process.stderr.write(`generate-laporan GAGAL at [${currentStep}]: ${err.message}\n`);
+    await sendAlert('generate-laporan', currentStep, err.message, {
+      detail: err.stack ? err.stack.split('\n').slice(0, 3).join(' | ') : undefined,
+    }).catch(() => {});
+    process.exit(1);
+  }
 }
 
-main().catch(err => {
-  process.stderr.write('generate-laporan error: ' + err.message + '\n');
-  process.exit(1);
-});
+main();
