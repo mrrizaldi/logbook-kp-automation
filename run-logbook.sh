@@ -5,6 +5,10 @@
 # menimpa exit code generate, sehingga "tidak ada commit" (3) menyamar jadi
 # "gagal" (1) dan manusia tidak pernah tahu harus menulis sendiri.
 #
+# Argumen skrip ini diteruskan apa adanya ke submit-logbook.js — unit systemd
+# memakainya untuk --retry-until. generate-kegiatan.js TIDAK ikut diulang:
+# teksnya dibuat sekali di sini, lalu dipakai untuk semua percobaan.
+#
 # Exit: 0 sukses · 2 entri hari ini sudah ada · 3 tidak ada commit · 1 gagal.
 set -eu
 cd "$(dirname "$0")"
@@ -23,4 +27,4 @@ if [ "$rc" -eq 3 ]; then
 fi
 [ "$rc" -eq 0 ] || exit "$rc"
 
-exec node submit-logbook.js "$kegiatan"
+exec node submit-logbook.js "$@" "$kegiatan"

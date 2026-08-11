@@ -9,6 +9,12 @@ WorkingDirectory=/home/mrrizaldi/dev/online-mis-automation
 # jadi jangan pernah berharap PATH warisan benar. node dari proto, gh dari /usr/bin.
 Environment=PATH=/home/mrrizaldi/.proto/tools/node/26.4.0/bin:/home/mrrizaldi/.local/bin:/usr/local/bin:/usr/bin:/bin
 EnvironmentFile=/etc/sumopod.env
-ExecStart=/home/mrrizaldi/dev/online-mis-automation/run-logbook.sh
+ExecStart=/home/mrrizaldi/dev/online-mis-automation/run-logbook.sh --retry-until=23:59
+# Type=oneshot SUDAH mematikan timeout start (terbaca TimeoutStartUSec=infinity,
+# bukan DefaultTimeoutStartUSec=1min30s), jadi retry tidak akan terbunuh di 90
+# detik. Ditulis eksplisit supaya tidak bergantung pada default yang kebetulan
+# berbeda dari default manager, dan supaya ada batas atas yang masuk akal:
+# retry sampai 23:59 dari pukul 19:00 butuh ~5 jam.
+TimeoutStartSec=21600
 # exit 2 = entri hari itu sudah ada, 3 = tidak ada commit (sudah dinotifikasi). Bukan kegagalan.
 SuccessExitStatus=0 2 3

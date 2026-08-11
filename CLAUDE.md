@@ -96,6 +96,79 @@ ssh mrrizaldi@192.168.31.221 'systemctl --user list-timers --all; loginctl show-
 
 ---
 
+## Retry logbook
+
+Situs MIS sering anomali. Tanpa retry, gagal pukul 19:00 berarti tidak ada yang mencoba lagi
+sampai besok.
+
+`--retry-until=HH:MM` (default MATI). Unit systemd memakai `--retry-until=23:59`.
+Ulangi tiap **5 menit**, **selalu dari login CAS** — sesi basi termasuk penyebab gagal yang
+masuk akal, jadi mengulang dari tengah cuma mengulangi kegagalan yang sama. `jar.clear()` di
+awal tiap percobaan.
+
+**Aman karena idempotensinya dari SERVER.** Percobaan kedua melihat entri percobaan pertama
+di fragmen dan berhenti dengan exit 2. Tidak ada berkas status lokal yang bisa berbohong.
+`retry-logbook.js` lama dihapus justru karena membaca `.last-submitted` yang sudah tiada.
+
+**Teks kegiatan dibuat SEKALI** di `run-logbook.sh`, sebelum loop. Regenerasi tiap percobaan
+membakar token dan membuat tiap percobaan mengirim kalimat berbeda — entri yang akhirnya
+masuk jadi bukan yang sudah diperiksa.
+
+### Transient vs deterministik
+
+| Diulang (transient) | Berhenti (deterministik) |
+|---|---|
+| timeout, `ECONNREFUSED`, `ECONNRESET`, `fetch failed` | teks kena filter kata terlarang |
+| HTTP 5xx | matakuliah `204725` tidak ada di dropdown |
+| login CAS gagal | `valMinggu` tidak cocok dengan yang diminta |
+| fragmen tidak termuat | `kp_daftar`/`mahasiswa` tidak ketemu di fragmen |
+| POST tidak terverifikasi | `SUMOPOD_API_KEY` tidak terbaca, `gh` gagal |
+
+**Default untuk galat yang tidak dikenal adalah transient.** Modul ini dibuat justru untuk
+anomali MIS yang tidak bernama; pemborosan terburuknya sudah dibatasi tenggat dan
+`RETRY_MAX_ATTEMPTS`. Kegagalan deterministik berhenti di percobaan pertama — menunggu lima
+jam untuk error yang tidak akan berubah itu sia-sia, dan menyembunyikan penyebabnya di balik
+puluhan kegagalan yang alasannya sama.
+
+**5xx dijadikan error di `req()`**, tidak dibiarkan lolos jadi "parsing gagal" di hilir.
+Klasifikasinya jadi jujur, bukan menebak dari gejala.
+
+### Notifikasi: satu di awal, satu di akhir
+
+| Kejadian | Telegram |
+|---|---|
+| percobaan 1 gagal | 1 pesan: "gagal, akan diulang tiap 5 menit sampai HH:MM" |
+| percobaan 2..N gagal | **DIAM** — hanya journal |
+| sukses di percobaan ke-N | pesan sukses, menyebut percobaan ke berapa dan pukul berapa |
+| tenggat/batas terlewat | 1 pesan menyerah: jumlah percobaan + error terakhir |
+| kegagalan deterministik | 1 pesan, disertai "tidak diulang" beserta sebabnya |
+
+Enam puluh notifikasi untuk satu situs yang sedang ngadat bukan informasi, itu kebisingan.
+
+### Dua penjaga yang berbeda tugas
+
+- **Tenggat `--retry-until`** membandingkan jam dinding WIB **dan tanggalnya**. Perbandingan
+  string `HH:MM` saja tidak bisa melihat pergantian hari: pukul `00:10` terbaca lebih kecil
+  daripada batas `23:59` dan loop tidak akan pernah berhenti. Tanggal WIB awal ikut disimpan.
+- **`RETRY_MAX_ATTEMPTS=60`** menangkap jam sistem yang aneh (NTP melompat, zona berubah).
+  Ini bukan hiasan: saat menulis test, jam palsunya lupa mengganti tanggal dan loop lolos ke
+  batas 60 — pengaman inilah yang menghentikannya.
+
+`RETRY_INTERVAL_MS` dan `RETRY_MAX_ATTEMPTS` bisa ditimpa lewat env **hanya untuk pengujian**;
+unit systemd tidak pernah menyetelnya.
+
+### TimeoutStartSec
+
+`Type=oneshot` **sudah** mematikan timeout start: unit terbaca `TimeoutStartUSec=infinity`
+walau `DefaultTimeoutStartUSec=1min 30s`. Jadi retry tidak pernah berisiko terbunuh di 90
+detik. Tetap ditulis eksplisit `TimeoutStartSec=21600` supaya tidak bergantung pada default
+yang kebetulan berbeda dari default manager, dan supaya ada batas atas yang masuk akal —
+retry 19:00 sampai 23:59 butuh ~5 jam.
+
+**Tidak ada timer terpisah untuk retry.** Retry hidup di dalam proses yang sama.
+
+---
+
 ## Alur logbook (HTTP, tanpa browser sama sekali)
 
 Playwright sudah dibuang dari jalur ini. Node 26 punya `fetch` bawaan; dependensi hanya `dotenv`.
@@ -392,6 +465,8 @@ cd ~/dev/online-mis-automation
 
 node submit-logbook.js --self-test          # offline, tanpa jaringan
 node submit-logbook.js --dry-run "teks"     # sampai rakit body, TIDAK mengirim
+node submit-logbook.js --retry-until=23:59 "teks"   # ulangi tiap 5 menit sampai 23:59
+RETRY_INTERVAL_MS=2000 RETRY_MAX_ATTEMPTS=3 node submit-logbook.js --dry-run --retry-until=23:59 "t"
 node submit-logbook.js "teks"               # kirim sungguhan
 echo "teks" | node submit-logbook.js        # teks dari stdin
 MINGGU_OVERRIDE=3 node submit-logbook.js "teks"   # isi minggu terlewat

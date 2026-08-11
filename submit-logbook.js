@@ -7,9 +7,15 @@
  *   node submit-logbook.js "teks kegiatan"
  *   echo "teks kegiatan" | node submit-logbook.js --dry-run
  *   MINGGU_OVERRIDE=1 node submit-logbook.js --dry-run "..."
+ *   node submit-logbook.js --retry-until=23:59 "teks"
  *   node submit-logbook.js --self-test     (offline, no network)
  *
  * Exit 0 = success, 1 = error, 2 = already submitted today.
+ *
+ * Retry aman di sini karena cek idempotensi berasal dari SERVER (GET fragmen,
+ * cari baris bertanggal hari ini), bukan berkas lokal. Jalan berulang tidak
+ * bisa menghasilkan entri dobel: percobaan kedua akan melihat entri percobaan
+ * pertama dan berhenti dengan exit 2.
  *
  * Truth lives on the server: week number is read from the page, and the
  * "already submitted" check reads the entry table — no local state file.
@@ -44,6 +50,122 @@ const MONTHS = ['JAN','FEB','MAR','APR','MAY','JUN','JUL','AUG','SEP','OCT','NOV
 const UA = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36';
 
 const log = (...a) => process.stderr.write(a.join(' ') + '\n');
+
+// ── Retry ─────────────────────────────────────────────────────────────────────
+// Interval dan batas bisa ditimpa lewat env HANYA untuk pengujian; unit systemd
+// tidak pernah menyetelnya.
+const RETRY_INTERVAL_MS = Number(process.env.RETRY_INTERVAL_MS || 5 * 60 * 1000);
+// Pengaman kalau jam sistem aneh (NTP melompat, zona berubah): batas waktu saja
+// tidak cukup untuk menghentikan loop kalau jamnya sendiri yang tidak maju.
+const RETRY_MAX_ATTEMPTS = Number(process.env.RETRY_MAX_ATTEMPTS || 60);
+
+/**
+ * Kegagalan yang TIDAK akan berubah kalau diulang. Menunggu lima jam untuk
+ * salah satu dari ini sia-sia, dan menyembunyikan penyebabnya di balik puluhan
+ * percobaan yang semuanya gagal dengan alasan sama.
+ */
+const DETERMINISTIC = [
+  /tidak ada di dropdown/i,          // matakuliah 204725 tidak ada di periode ini
+  /Fragmen membalas minggu/i,        // valMinggu tidak cocok
+  /kp_daftar\/mahasiswa tidak ada/i, // identitas form tidak ketemu
+  /Teks kegiatan kosong/i,
+  /kata terlarang/i,                 // teks kena filter server
+  /SUMOPOD_API_KEY/i,
+  /gh api gagal|gh tidak bisa dijalankan/i,
+  /Missing required env var/i,
+];
+
+/**
+ * Selain daftar di atas, semuanya dianggap transient. Defaultnya sengaja
+ * "ulangi": modul ini dibuat justru untuk anomali MIS yang tidak bernama, dan
+ * pemborosan terburuknya sudah dibatasi tenggat serta RETRY_MAX_ATTEMPTS.
+ */
+function classify(err) {
+  const msg = String(err && err.message || err);
+  return DETERMINISTIC.some(re => re.test(msg)) ? 'deterministik' : 'transient';
+}
+
+/** Jam dinding WIB — dipisah supaya bisa dipalsukan di self-test. */
+function wibNow(d = new Date()) {
+  return {
+    date: d.toLocaleDateString('en-CA', { timeZone: 'Asia/Jakarta' }),
+    time: d.toLocaleTimeString('en-GB', { timeZone: 'Asia/Jakarta', hour12: false }).slice(0, 5),
+  };
+}
+
+function parseRetryUntil(args) {
+  const flag = args.find(a => a.startsWith('--retry-until='));
+  if (!flag) return null;
+  const v = flag.slice('--retry-until='.length).trim();
+  if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(v)) {
+    throw new Error(`--retry-until harus HH:MM 24 jam, dapat "${v}"`);
+  }
+  return v;
+}
+
+/**
+ * Perbandingan string cukup karena HH:MM selalu dua digit. Yang tidak bisa
+ * ditangani perbandingan string adalah pergantian hari — pukul 00:10 terbaca
+ * lebih kecil daripada batas 23:59 dan loop tidak akan pernah berhenti. Karena
+ * itu tanggal WIB awal ikut dibandingkan.
+ */
+function lewatBatas(mulai, sekarang, retryUntil) {
+  return sekarang.date !== mulai.date || sekarang.time >= retryUntil;
+}
+
+/**
+ * @param {object} o
+ * @param {(n:number)=>Promise<'success'|'already'|'dry'>} o.attempt mulai dari login CAS
+ * @returns {Promise<{outcome:string, attempts:number, error?:Error}>}
+ */
+async function runWithRetry(o) {
+  const {
+    attempt, retryUntil,
+    intervalMs  = RETRY_INTERVAL_MS,
+    maxAttempts = RETRY_MAX_ATTEMPTS,
+    now = wibNow,
+    sleep = ms => new Promise(r => setTimeout(r, ms)),
+    onFirstFailure = async () => {},
+    onGiveUp = async () => {},
+    onDeterministic = async () => {},
+  } = o;
+
+  const mulai = now();
+  let n = 0;
+  for (;;) {
+    n++;
+    try {
+      return { outcome: await attempt(n), attempts: n };
+    } catch (e) {
+      const jenis = classify(e);
+      log(`percobaan ${n} @ ${now().time} WIB gagal (${jenis}): ${e.message}`);
+
+      if (jenis === 'deterministik') {
+        await onDeterministic(e, n);
+        return { outcome: 'deterministik', attempts: n, error: e };
+      }
+      // Tanpa --retry-until perilakunya persis seperti sebelum ada retry.
+      if (!retryUntil) throw e;
+      if (n >= maxAttempts) {
+        await onGiveUp(e, n, `batas ${maxAttempts} percobaan`);
+        return { outcome: 'menyerah', attempts: n, error: e };
+      }
+      if (lewatBatas(mulai, now(), retryUntil)) {
+        await onGiveUp(e, n, `batas waktu ${retryUntil}`);
+        return { outcome: 'menyerah', attempts: n, error: e };
+      }
+      // Satu pesan di percobaan pertama, lalu diam. Enam puluh notifikasi
+      // untuk satu situs yang sedang ngadat bukan informasi, itu kebisingan.
+      if (n === 1) await onFirstFailure(e, retryUntil);
+      await sleep(intervalMs);
+      // Diperiksa lagi setelah tidur: tidur lima menit bisa melewati tenggat.
+      if (lewatBatas(mulai, now(), retryUntil)) {
+        await onGiveUp(e, n, `batas waktu ${retryUntil}`);
+        return { outcome: 'menyerah', attempts: n, error: e };
+      }
+    }
+  }
+}
 
 // ── Cookie jar ────────────────────────────────────────────────────────────────
 // One flat Map. The two hosts (CAS + MIS) never share a cookie name here, and
@@ -91,6 +213,11 @@ async function req(url, { method = 'GET', body = null, referer = null } = {}) {
     }
     const text = await res.text();
     log(`  ${res.status} ${current} (${text.length} bytes)`);
+    // 5xx dijadikan error di sini, bukan dibiarkan lolos jadi "parsing gagal"
+    // di hilir — klasifikasi transient jadi jujur, bukan menebak dari gejala.
+    if (res.status >= 500) {
+      throw new Error(`HTTP ${res.status} dari ${current}`);
+    }
     return { status: res.status, url: current, text };
   }
   throw new Error('Terlalu banyak redirect');
@@ -233,8 +360,12 @@ async function notify(text) {
   }
 }
 
-const msgSukses = ({ tanggal, minggu, jamMulai, jamSelesai, nokplogbook, tersimpan }) =>
+const msgSukses = ({ tanggal, minggu, jamMulai, jamSelesai, nokplogbook, tersimpan, percobaan }) =>
   [`\u2705 <b>Logbook tersimpan</b>`,
+   ...(percobaan > 1
+     ? [`\u{1F501} Berhasil di percobaan ke-${percobaan}, pukul `
+        + `${new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Jakarta', hour12: false }).slice(0, 5)} WIB`]
+     : []),
    `\u{1F4C5} ${esc(tanggal)} \u00b7 minggu ke-${minggu} \u00b7 ${esc(jamMulai)}-${esc(jamSelesai)}`,
    `\u{1F517} nokplogbook: <code>${esc(nokplogbook || '?')}</code>`,
    ``,
@@ -249,10 +380,27 @@ const msgSudahAda = ({ tanggal, minggu, tersimpan }) =>
    `<b>Entri yang sudah tersimpan:</b>`,
    esc(tersimpan)].join('\n');
 
-const msgGagal = ({ langkah, error }) =>
+const msgAkanUlang = ({ langkah, error, retryUntil }) =>
+  [`\u26a0\ufe0f <b>Logbook gagal, akan diulang</b>`,
+   `\u{1F4CD} Langkah: ${esc(langkah)}`,
+   `\u{1F6A8} ${esc(String(error).slice(0, 300))}`,
+   ``,
+   `Mencoba lagi tiap 5 menit sampai ${esc(retryUntil)} WIB.`,
+   `Tidak ada notifikasi lagi sampai berhasil atau menyerah.`].join('\n');
+
+const msgMenyerah = ({ percobaan, alasan, error }) =>
+  [`\u274c <b>Logbook menyerah</b>`,
+   `\u{1F501} ${percobaan} percobaan, berhenti karena ${esc(alasan)}`,
+   `\u{1F6A8} Error terakhir: ${esc(String(error).slice(0, 400))}`,
+   `\u{1F552} ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })}`].join('\n');
+
+const msgGagal = ({ langkah, error, deterministik }) =>
   [`\u274c <b>Logbook GAGAL</b>`,
    `\u{1F4CD} Langkah: ${esc(langkah)}`,
    `\u{1F6A8} ${esc(String(error).slice(0, 500))}`,
+   ...(deterministik
+     ? [``, `Tidak diulang: kegagalan ini tidak akan berubah kalau dicoba lagi.`]
+     : []),
    `\u{1F552} ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })}`].join('\n');
 
 // ── Main ──────────────────────────────────────────────────────────────────────
@@ -267,17 +415,28 @@ async function readKegiatan(args) {
 
 let langkah = 'persiapan';
 
-async function main() {
-  const args   = process.argv.slice(2);
-  const dryRun = args.includes('--dry-run');
-
+/**
+ * Teks disiapkan SEKALI, di luar loop. Kalau digenerate ulang tiap percobaan,
+ * token terbakar percuma dan tiap percobaan mengirim kalimat yang berbeda —
+ * entri yang akhirnya masuk jadi bukan yang sudah diperiksa.
+ */
+async function prepareKegiatan(args) {
   const raw = await readKegiatan(args);
   if (!raw) throw new Error('Teks kegiatan kosong. Beri lewat argumen CLI atau stdin.');
   const clean = prepare(raw);              // throws on forbidden words
-  const kegiatan = clean.text;
   if (clean.mapped.length)   log(`  dipetakan ke padanan aman: ${clean.mapped.join(' ')}`);
   if (clean.stripped.length) log(`  karakter belum teruji, diganti spasi: ${clean.stripped.join(' ')}`);
-  log(`Kegiatan OK (${kegiatan.length} karakter)`);
+  log(`Kegiatan OK (${clean.text.length} karakter)`);
+  return clean.text;
+}
+
+/**
+ * Satu percobaan penuh, SELALU dari login CAS. Sesi yang basi atau setengah
+ * jadi termasuk penyebab gagal yang masuk akal, jadi mengulang dari tengah
+ * hanya akan mengulangi kegagalan yang sama.
+ */
+async function attemptSubmit({ kegiatan, dryRun, percobaan = 1 }) {
+  jar.clear();
 
   langkah = 'login CAS';
   log('1/5 CAS login');
@@ -342,7 +501,7 @@ async function main() {
     log(`  sudah ada entri ${today.table} — tidak submit`);
     await notify(msgSudahAda({ tanggal: today.table, minggu, tersimpan: sudah.kegiatan }));
     process.stdout.write('already submitted');
-    process.exit(2);
+    return 'already';
   }
 
   log('4/5 Rakit body');
@@ -351,7 +510,7 @@ async function main() {
   if (dryRun) {
     log('DRY RUN — tidak ada POST yang dikirim');
     process.stdout.write(body + '\n');
-    process.exit(0);
+    return 'dry';
   }
 
   langkah = 'POST simpan';
@@ -374,12 +533,40 @@ async function main() {
 
   await notify(msgSukses({
     tanggal: today.table, minggu, jamMulai: row.jamMulai, jamSelesai: row.jamSelesai,
-    nokplogbook: nok, tersimpan: row.kegiatan,
+    nokplogbook: nok, tersimpan: row.kegiatan, percobaan,
   }));
+  return 'success';
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+const EXIT = { success: 0, dry: 0, already: 2, deterministik: 1, menyerah: 1 };
+
+async function main() {
+  const args       = process.argv.slice(2);
+  const dryRun     = args.includes('--dry-run');
+  const retryUntil = parseRetryUntil(args);
+  const kegiatan   = await prepareKegiatan(args);
+
+  if (retryUntil) log(`Retry aktif: ulangi tiap ${RETRY_INTERVAL_MS / 1000}s sampai ${retryUntil} WIB `
+                      + `(maks ${RETRY_MAX_ATTEMPTS} percobaan)`);
+
+  const res = await runWithRetry({
+    retryUntil,
+    attempt: percobaan => attemptSubmit({ kegiatan, dryRun, percobaan }),
+    onFirstFailure: (e) => notify(msgAkanUlang({ langkah, error: e.message, retryUntil })),
+    onDeterministic: (e) => notify(msgGagal({ langkah, error: e.message, deterministik: true })),
+    onGiveUp: (e, n, alasan) => notify(msgMenyerah({ percobaan: n, alasan, error: e.message })),
+  });
+
+  if (res.outcome === 'deterministik' || res.outcome === 'menyerah') {
+    process.stdout.write(`error: ${res.error.message}`);
+  }
+  log(`selesai: ${res.outcome} setelah ${res.attempts} percobaan`);
+  process.exitCode = EXIT[res.outcome] ?? 1;
 }
 
 // ── Offline self-check for the parsing/sanitising logic ──────────────────────
-function selfTest() {
+async function selfTest() {
   const assert = require('assert');
 
   assert.deepStrictEqual(
@@ -401,6 +588,139 @@ function selfTest() {
   assert.strictEqual(rows.length, 1, 'header row tidak ikut, alert tidak menggeser indeks');
   assert.strictEqual(rows[0].tanggal, '04-AUG-26');
   assert.strictEqual(rows[0].kegiatan, 'kerja & lapor');
+
+  // ── Retry: klasifikasi ─────────────────────────────────────────────────────
+  const det = [
+    'Matakuliah 204725 tidak ada di dropdown periode ini',
+    'Fragmen membalas minggu 3, diminta 2',
+    'kp_daftar/mahasiswa tidak ada di fragmen (dump: x)',
+    'Teks kegiatan kosong. Beri lewat argumen CLI atau stdin.',
+    'memuat kata terlarang: update',
+    'SUMOPOD_API_KEY tidak ada di environment',
+    'gh api gagal (exit 1) untuk repos/x',
+    'Missing required env var: PENS_PASSWORD',
+  ];
+  for (const m of det) assert.strictEqual(classify(new Error(m)), 'deterministik', m);
+
+  const trans = [
+    'fetch failed',
+    'connect ECONNREFUSED 202.9.85.72:443',
+    'read ECONNRESET',
+    'HTTP 503 dari https://online.mis.pens.ac.id/mEntry_Logbook_KP1.php',
+    'Login CAS gagal — mendarat di https://login.pens.ac.id/cas/login',
+    'Gagal membaca onload showEntry_Logbook_KP1(...)',
+    'Entri 11-AUG-26 tidak muncul setelah POST',
+    'The operation was aborted due to timeout',
+    'galat yang belum pernah terlihat',   // default = transient, sengaja
+  ];
+  for (const m of trans) assert.strictEqual(classify(new Error(m)), 'transient', m);
+
+  // ── Retry: parsing flag dan batas waktu ────────────────────────────────────
+  assert.strictEqual(parseRetryUntil(['--retry-until=23:59']), '23:59');
+  assert.strictEqual(parseRetryUntil(['--dry-run']), null, 'default mati');
+  assert.throws(() => parseRetryUntil(['--retry-until=24:00']), /HH:MM/);
+  assert.throws(() => parseRetryUntil(['--retry-until=7:5']), /HH:MM/);
+
+  const h = { date: '2026-08-11', time: '19:00' };
+  assert.ok(!lewatBatas(h, { date: '2026-08-11', time: '23:58' }, '23:59'));
+  assert.ok(lewatBatas(h, { date: '2026-08-11', time: '23:59' }, '23:59'), 'tepat batas = berhenti');
+  assert.ok(lewatBatas(h, { date: '2026-08-12', time: '00:10' }, '23:59'),
+            'ganti hari berhenti walau jam terbaca lebih kecil');
+
+  // ── Retry: loop, dengan jam dan tidur palsu ────────────────────────────────
+  // Jam palsu WAJIB ikut mengganti tanggal saat lewat tengah malam. Versi
+  // pertama tidak, dan test batas-waktu lolos ke batas 60 percobaan karena
+  // satu-satunya penjaga rollover memang perbandingan TANGGAL — jam palsunya
+  // yang berbohong, bukan kodenya.
+  const jamPalsu = (mulai, langkahMenit) => {
+    let menit = Number(mulai.slice(0, 2)) * 60 + Number(mulai.slice(3));
+    const fmt = () => ({
+      date: ['2026-08-11', '2026-08-12', '2026-08-13'][Math.floor(menit / 1440)],
+      time: String(Math.floor(menit % 1440 / 60)).padStart(2, '0')
+          + ':' + String(menit % 60).padStart(2, '0'),
+    });
+    return { now: fmt, maju: () => { menit += langkahMenit; } };
+  };
+
+  {
+    const j = jamPalsu('23:50', 15);
+    assert.deepStrictEqual(j.now(), { date: '2026-08-11', time: '23:50' });
+    j.maju();
+    assert.deepStrictEqual(j.now(), { date: '2026-08-12', time: '00:05' },
+                           'jam palsu ikut mengganti tanggal');
+  }
+
+  // (a) sukses di percobaan ke-3
+  {
+    const jam = jamPalsu('19:00', 5);
+    let n = 0, pesanPertama = 0;
+    const r = await runWithRetry({
+      retryUntil: '23:59', intervalMs: 0, now: jam.now,
+      sleep: async () => jam.maju(),
+      onFirstFailure: async () => { pesanPertama++; },
+      attempt: async () => { n++; if (n < 3) throw new Error('fetch failed'); return 'success'; },
+    });
+    assert.deepStrictEqual({ outcome: r.outcome, attempts: r.attempts },
+                           { outcome: 'success', attempts: 3 });
+    assert.strictEqual(pesanPertama, 1, 'hanya satu notifikasi walau dua kali gagal');
+  }
+
+  // (b) entri sudah ada = berhenti, bukan diulang
+  {
+    const r = await runWithRetry({ retryUntil: '23:59', intervalMs: 0,
+      attempt: async () => 'already' });
+    assert.deepStrictEqual({ outcome: r.outcome, attempts: r.attempts },
+                           { outcome: 'already', attempts: 1 });
+  }
+
+  // (c) batas waktu terlewat
+  {
+    const jam = jamPalsu('23:40', 10);
+    let menyerah = null;
+    const r = await runWithRetry({
+      retryUntil: '23:59', intervalMs: 0, now: jam.now,
+      sleep: async () => jam.maju(),
+      onGiveUp: async (e, n, alasan) => { menyerah = { n, alasan }; },
+      attempt: async () => { throw new Error('fetch failed'); },
+    });
+    assert.strictEqual(r.outcome, 'menyerah');
+    assert.match(menyerah.alasan, /batas waktu 23:59/);
+    assert.ok(r.attempts >= 1 && r.attempts <= 3, `berhenti cepat, bukan ${r.attempts}x`);
+  }
+
+  // (d) kegagalan deterministik berhenti di percobaan pertama
+  {
+    let ulang = 0, det2 = 0;
+    const r = await runWithRetry({
+      retryUntil: '23:59', intervalMs: 0,
+      sleep: async () => { ulang++; },
+      onDeterministic: async () => { det2++; },
+      attempt: async () => { throw new Error('Matakuliah 204725 tidak ada di dropdown'); },
+    });
+    assert.deepStrictEqual({ outcome: r.outcome, attempts: r.attempts },
+                           { outcome: 'deterministik', attempts: 1 });
+    assert.strictEqual(ulang, 0, 'tidak pernah tidur');
+    assert.strictEqual(det2, 1);
+  }
+
+  // (e) batas percobaan keras, kalau jam macet
+  {
+    const r = await runWithRetry({
+      retryUntil: '23:59', intervalMs: 0, maxAttempts: 4,
+      now: () => ({ date: '2026-08-11', time: '19:00' }),   // jam tidak pernah maju
+      sleep: async () => {},
+      attempt: async () => { throw new Error('fetch failed'); },
+    });
+    assert.deepStrictEqual({ outcome: r.outcome, attempts: r.attempts },
+                           { outcome: 'menyerah', attempts: 4 });
+  }
+
+  // (f) tanpa --retry-until, kegagalan dilempar seperti sebelum ada retry
+  {
+    await assert.rejects(() => runWithRetry({
+      retryUntil: null, attempt: async () => { throw new Error('fetch failed'); },
+    }), /fetch failed/);
+  }
 
   require('./sanitize').selfTest();
   assert.throws(() => prepare('melakukan update modul'), /update/i);
@@ -432,17 +752,23 @@ function selfTest() {
 }
 
 // Exported so the three notification shapes can be exercised without a POST.
-module.exports = { msgSukses, msgSudahAda, msgGagal, notify };
+module.exports = {
+  msgSukses, msgSudahAda, msgGagal, msgAkanUlang, msgMenyerah, notify,
+  classify, parseRetryUntil, lewatBatas, wibNow, runWithRetry,
+};
 
 if (require.main !== module) {
   // required as a module: expose helpers only, run nothing
 } else if (process.argv.includes('--self-test')) {
-  selfTest();
+  selfTest().catch(e => { console.error(e); process.exit(1); });
 } else {
   main().catch(async e => {
+    // Jalur ini dipakai saat retry MATI, dan saat persiapan teks gagal sebelum
+    // loop dimulai. Kegagalan di dalam loop sudah punya notifikasinya sendiri.
     log(`GAGAL di ${langkah}: ${e.message}`);
     process.stdout.write(`error: ${e.message}`);
-    await notify(msgGagal({ langkah, error: e.message }));
+    await notify(msgGagal({ langkah, error: e.message,
+                            deterministik: classify(e) === 'deterministik' }));
     process.exit(1);
   });
 }
