@@ -33,7 +33,11 @@ const { sendDocument, sendAlert } = require('./telegram');
 // max_output_tokens 8192 — plafon yang sama dengan MiniMax, jadi memintanya
 // 16000 hanya dijepit server dan gagal sebagai JSON terpotong. Pro 65535.
 const MODEL_LAPORAN = 'deepseek-v4-pro';
-const MAX_TOKENS    = 16000;
+// Terukur naik seiring project-knowledge.md tumbuh: 8.599 -> 11.001 -> 14.023
+// token untuk minggu yang sama. Plafon 16.000 tinggal sedikit sisa, dan
+// mentoknya berupa laporan tidak terbit. Pro sanggup 65.535, jadi kelonggaran
+// ini gratis.
+const MAX_TOKENS    = 32000;
 const CHROMIUM      = cfg.CHROMIUM;
 const DIR           = __dirname;
 const LOGO_B64      = fs.readFileSync(path.join(DIR, 'pens-logo.png')).toString('base64');

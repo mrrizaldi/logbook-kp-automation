@@ -229,7 +229,7 @@ opsi `model`; jangan tambah konstanta model kedua di `llm.js`.
 | Pemakai | Model | `max_tokens` |
 |---|---|---|
 | `generate-kegiatan.js` | `MiniMax-M2.7-highspeed` | 2000 |
-| `generate-laporan.js` | **`deepseek-v4-pro`** | **16000** |
+| `generate-laporan.js` | **`deepseek-v4-pro`** | **32000** |
 
 **Kenapa laporan pakai model dan plafon berbeda:** keluaran JSON laporan panjang (ringkasan +
 2 paragraf latar belakang + tabel 3 baris + 3 section @2 paragraf + 2 cuplikan TypeScript +
@@ -324,6 +324,10 @@ pembimbing, itu misrepresentasi, bukan sekadar tidak akurat.
 - **Tidak ada bahan → semua `cuplikanKode` null dan laporan terbit tanpa cuplikan.**
   Validator menolak cuplikan yang muncul tanpa bahan asli. Jangan pernah menambal dengan
   karangan atau placeholder.
+
+**Pemakaian token naik seiring `project-knowledge.md` tumbuh** — 8.599 → 11.001 → 14.023
+untuk minggu yang sama. Plafon dinaikkan ke 32.000; pro sanggup 65.535. Kalau file konteks
+ditambah lagi, periksa angka `llm:` di journal sebelum menganggapnya aman.
 
 Terukur pada minggu 2 setelah saringan hunk: **9 potongan** terambil (termasuk
 `master-data.service.ts`, 60 baris hasil pemotongan di sekitar `setPaymentMethodActive`),
