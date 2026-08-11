@@ -18,14 +18,16 @@ if ! command -v node &>/dev/null; then
 fi
 info "Node.js $(node -v)"
 
-# Claude CLI
-CLAUDE_BIN="${HOME}/.nvm/versions/node/$(node -e "require('fs').readdirSync(process.env.HOME+'/.nvm/versions/node').sort().reverse()[0]" 2>/dev/null)/bin/claude"
-if ! command -v claude &>/dev/null && [ ! -f "$CLAUDE_BIN" ]; then
-  warn "Claude CLI not found. Installing..."
-  npm install -g @anthropic-ai/claude-code
-  info "Claude CLI installed. Run 'claude' to log in (one-time browser auth)."
+# gh CLI — the only commit source. No LLM CLI is installed: all model calls go
+# over HTTP to Sumopod, keyed by SUMOPOD_API_KEY.
+if ! command -v gh &>/dev/null; then
+  warn "gh CLI not found. Install: https://cli.github.com"
+  exit 1
+fi
+if ! gh auth status &>/dev/null; then
+  warn "gh is installed but not logged in. Run: gh auth login"
 else
-  info "Claude CLI found"
+  info "gh CLI authenticated"
 fi
 
 section "2. Installing npm dependencies"
@@ -33,8 +35,10 @@ npm install
 info "Dependencies installed"
 
 section "3. Installing Playwright Chromium"
+# Only generate-laporan.js needs a browser, to render the PDF.
+# submit-logbook.js is pure HTTP.
 npx playwright install chromium
-info "Chromium installed"
+info "Chromium installed (dipakai HANYA untuk render PDF laporan)"
 
 section "4. Configuring .env"
 if [ -f .env ]; then
@@ -93,19 +97,30 @@ echo ""
 echo "The LLM key is read from SUMOPOD_API_KEY (see /etc/sumopod.env), never .env"
 
 section "7. Test run"
-echo "Run a quick test:"
+echo "Offline self-tests (no network, no POST):"
 echo ""
-echo "  node submit-logbook.js        # test logbook submission"
-echo "  node generate-laporan.js      # generate this week's laporan"
-echo "  MINGGU_OVERRIDE=1 node generate-laporan.js  # generate for a specific week"
+echo "  node submit-logbook.js  --self-test"
+echo "  node github-commits.js  --self-test"
+echo "  node generate-kegiatan.js --self-test"
+echo "  node code-snippets.js   --self-test"
+echo "  node generate-laporan.js --self-test"
+echo ""
+echo "Dry runs (talk to the network, still send nothing):"
+echo ""
+echo "  node submit-logbook.js --dry-run \"teks kegiatan\"   # no POST"
+echo "  node generate-laporan.js --dry-run                  # renders PDF, sends nothing"
 echo ""
 
-section "8. Cron automation (optional)"
-echo "Add to crontab for daily automation (Mon-Fri 19:00 WIB = 12:00 UTC):"
+section "8. Scheduling (systemd user timers, not cron)"
+echo "Unit files live in systemd/ — copy them and enable:"
 echo ""
-echo "  crontab -e"
-echo "  # Add:"
-echo "  0 12 * * 1-5 cd $(pwd) && node submit-logbook.js >> ~/.kp-automation.log 2>&1"
-echo "  0 12 * * 5   cd $(pwd) && node generate-laporan.js >> ~/.kp-automation.log 2>&1"
+echo "  cp systemd/logbook-*.{service,timer} ~/.config/systemd/user/"
+echo "  loginctl enable-linger \"$USER\"    # WAJIB: tanpa ini timer mati saat logout"
+echo "  systemctl --user daemon-reload"
+echo "  systemctl --user enable --now logbook-submit.timer logbook-laporan.timer"
+echo "  systemctl --user list-timers --all"
 echo ""
+warn "Edit the copied unit files: WorkingDirectory dan PATH masih menunjuk mesin asal."
+echo ""
+echo -e "${GREEN}Setup complete!${NC}"
 echo -e "${GREEN}Setup complete!${NC}"

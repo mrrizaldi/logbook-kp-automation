@@ -4,13 +4,20 @@
   "description": "Automasi logbook + laporan mingguan KP PENS",
   "main": "submit-logbook.js",
   "scripts": {
-    "test": "node submit-logbook.js --self-test && node github-commits.js --self-test && node generate-kegiatan.js --self-test && node generate-laporan.js --self-test"
+    "test": "node submit-logbook.js --self-test && node github-commits.js --self-test && node generate-kegiatan.js --self-test && node code-snippets.js --self-test && node generate-laporan.js --self-test"
   },
   "keywords": [],
   "author": "",
-  "license": "ISC",
+  "license": "MIT",
   "dependencies": {
     "dotenv": "^17.4.2",
     "playwright-core": "^1.59.1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mrrizaldi/logbook-kp-automation.git"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }
