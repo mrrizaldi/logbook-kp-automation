@@ -87,7 +87,6 @@ function sendDocument(filePath, caption = '') {
  * @param {string} error  - Error message
  * @param {object} [extra] - Optional extra context
  * @param {string} [extra.detail] - Additional detail text
- * @param {string} [extra.screenshot] - Screenshot filename
  */
 function sendAlert(script, step, error, extra = {}) {
   const lines = [
@@ -96,7 +95,6 @@ function sendAlert(script, step, error, extra = {}) {
     `\u{1F6A8} Error: ${error}`,
   ];
   if (extra.detail) lines.push(`\u{1F4CB} Detail: ${extra.detail}`);
-  if (extra.screenshot) lines.push(`\u{1F4F8} Screenshot: ${extra.screenshot}`);
   lines.push(`\u{1F552} ${new Date().toLocaleString('id-ID', { timeZone: 'Asia/Jakarta' })}`);
   return sendMessage(lines.join('\n'));
 }
