@@ -1,0 +1,16 @@
+[Unit]
+Description=Generate laporan mingguan KP (PDF), tanpa mengirim
+Documentation=file:///home/mrrizaldi/dev/online-mis-automation/CLAUDE.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/mrrizaldi/dev/online-mis-automation
+Environment=PATH=/home/mrrizaldi/.proto/tools/node/26.4.0/bin:/home/mrrizaldi/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/sumopod.env
+# --notify-only: PDF dirender lalu HANYA kabar teks yang dikirim. PDF tidak
+# pernah dikirim otomatis — model pernah merujuk nomor migration yang salah dan
+# menyebut berkas yang tidak tersentuh, jadi dokumen yang dinilai pembimbing
+# harus dibaca manusia sebelum dikumpulkan.
+ExecStart=/home/mrrizaldi/.proto/tools/node/26.4.0/bin/node generate-laporan.js --notify-only
+# Tidak ada SuccessExitStatus: generate-laporan.js cuma punya 0 sukses dan
+# 1 gagal. Tidak ada exit non-nol yang bermakna sukses di skrip ini.

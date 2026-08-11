@@ -1,0 +1,14 @@
+[Unit]
+Description=Submit logbook KP1 ke online.mis.pens.ac.id
+Documentation=file:///home/mrrizaldi/dev/online-mis-automation/CLAUDE.md
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/mrrizaldi/dev/online-mis-automation
+# PATH eksplisit: /usr/bin/npm adalah symlink mati ke ~/.nvm yang sudah dihapus,
+# jadi jangan pernah berharap PATH warisan benar. node dari proto, gh dari /usr/bin.
+Environment=PATH=/home/mrrizaldi/.proto/tools/node/26.4.0/bin:/home/mrrizaldi/.local/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/sumopod.env
+ExecStart=/home/mrrizaldi/dev/online-mis-automation/run-logbook.sh
+# exit 2 = entri hari itu sudah ada, 3 = tidak ada commit (sudah dinotifikasi). Bukan kegagalan.
+SuccessExitStatus=0 2 3

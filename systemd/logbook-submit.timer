@@ -1,0 +1,12 @@
+[Unit]
+Description=Logbook KP1 tiap hari kerja 19:00 WIB
+
+[Timer]
+OnCalendar=Mon..Fri 19:00 Asia/Jakarta
+# Homeserver mati jam 19:00 -> job dikejar begitu hidup lagi.
+Persistent=true
+RandomizedDelaySec=0
+Unit=logbook-submit.service
+
+[Install]
+WantedBy=timers.target

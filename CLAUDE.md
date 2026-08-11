@@ -59,10 +59,39 @@ atau stdin. Perekatnya **tidak boleh pipa**: dengan `pipefail`, exit code submit
 exit code generate, sehingga "tidak ada commit" (3) menyamar jadi "gagal" (1) dan tidak
 ada yang tahu bahwa teks harus ditulis manusia.
 
+### Timer laporan mingguan
+
+`logbook-laporan.{service,timer}` — `OnCalendar=Fri 19:30 Asia/Jakarta`, `Persistent=true`.
+`WorkingDirectory`, `Environment=PATH`, dan `EnvironmentFile` disalin persis dari unit submit.
+Tanpa `SuccessExitStatus`: `generate-laporan.js` hanya punya 0 sukses dan 1 gagal.
+
+**`ExecStart` memakai `--notify-only`: PDF di-render tapi TIDAK dikirim otomatis.**
+Yang dikirim cuma kabar teks berisi path-nya. Alasannya terukur, bukan kehati-hatian abstrak:
+model pernah merujuk nomor migration yang salah, dan draf lama menyebut empat berkas yang
+tidak ada atau tidak tersentuh. Dokumen yang dinilai pembimbing harus dibaca manusia sebelum
+dikumpulkan. **Jangan ganti ke mode kirim otomatis.**
+
+Tiga mode `generate-laporan.js`:
+
+| Flag | PDF | Telegram |
+|---|---|---|
+| `--dry-run` | dirender | tidak ada apa pun |
+| `--notify-only` | dirender | teks saja (dipakai timer) |
+| (tanpa flag) | dirender | dokumen PDF dikirim |
+
 ```bash
-systemctl --user list-timers logbook-submit.timer   # NEXT harus hari kerja 19:00 WIB
-systemctl --user start logbook-submit.service       # uji manual
+systemctl --user list-timers --all                  # HARUS ada dua timer logbook-*
+systemctl --user start logbook-submit.service       # uji manual (HATI-HATI: benar-benar POST)
 journalctl --user -u logbook-submit -n 30 --no-pager
+journalctl --user -u logbook-laporan -n 30 --no-pager
+```
+
+**Semua `systemctl --user` harus dijalankan DI SERVER.** Unit-nya ada di `ubuntu-server`,
+bukan di laptop `debian-aldi`. Menjalankannya di laptop membalas `0 timers listed` dan
+`Linger=no` — pernah terbaca sebagai "timer mati" padahal timernya sehat di server:
+
+```bash
+ssh mrrizaldi@192.168.31.221 'systemctl --user list-timers --all; loginctl show-user mrrizaldi -p Linger'
 ```
 
 ---
@@ -276,8 +305,14 @@ pembimbing, itu misrepresentasi, bukan sekadar tidak akurat.
 
 - Kode diambil dari **patch commit**, bukan isi berkas utuh — patch sudah memuat baris hasil
   perubahan berikut konteksnya. Baris `-` dibuang, `+` dan konteks dipertahankan.
-- Saringan: hanya `.ts`/`.tsx`, buang lockfile dan snapshot, buang berkas > 500 baris,
-  hunk 4–22 baris, satu potongan per berkas.
+- Saringan: hanya `.ts`/`.tsx`, buang lockfile dan snapshot, hunk minimal 4 baris,
+  satu potongan per berkas. Potongan lebih dari **60 baris DIPOTONG, bukan dibuang**,
+  dan jendelanya dipusatkan pada baris tambahan (3 baris konteks sebelum tambahan pertama)
+  — awal hunk sering cuma import yang tidak menjelaskan pekerjaannya.
+- **Batas berlaku pada POTONGAN, bukan pada berkas.** Batas per-berkas (>500 baris) yang
+  dipakai sebentar itu salah sasaran: `master-data.service.ts` (606 baris) terbuang padahal
+  justru perubahan terbesar minggu itu (+209/−4 dan +70/−5), sementara yang dikutip cuma
+  belasan baris. Panjang berkas tidak mengatakan apa pun tentang keterbacaan potongannya.
 - Prompt mengirim potongan itu sebagai BAHAN dengan perintah menyalin persis; model hanya
   menulis judul dan penjelasan.
 - **`enforceSnippets()` tidak percaya pada perintah itu.** Kode hasil model dicocokkan dengan
@@ -290,12 +325,10 @@ pembimbing, itu misrepresentasi, bukan sekadar tidak akurat.
   Validator menolak cuplikan yang muncul tanpa bahan asli. Jangan pernah menambal dengan
   karangan atau placeholder.
 
-Terukur pada minggu 2: 8 potongan terambil, model memilih 2, **41/41 baris identik** dengan
-sumbernya, dan 6/6 berkas yang disebut prosa benar-benar ada di commit.
-
-**Batas yang diketahui:** saringan > 500 baris membuang `master-data.service.ts` (606 baris)
-— padahal itu justru perubahan terbesar minggu itu (+209/−4). Batas itu berlaku pada berkas,
-bukan pada potongannya. Kalau laporan terasa kehilangan inti pekerjaan, ini penyebabnya.
+Terukur pada minggu 2 setelah saringan hunk: **9 potongan** terambil (termasuk
+`master-data.service.ts`, 60 baris hasil pemotongan di sekitar `setPaymentMethodActive`),
+model memilih 2, **77/77 baris identik** dengan sumbernya, nol penimpaan, dan 6/6 berkas yang
+disebut prosa benar-benar tersentuh commit.
 
 **Isi laporan ditentukan `project-knowledge.md`, bukan kode.** File itu di-inject bulat-bulat
 ke prompt dan **gitignored** (memuat info perusahaan). Sudah ditulis ulang untuk

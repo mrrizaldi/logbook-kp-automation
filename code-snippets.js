@@ -30,9 +30,14 @@ const REPO = (process.env.GITHUB_REPOS || '').split(',')[0].trim();
 // tidak menjelaskan apa pun tentang pekerjaan minggu itu.
 const SKIP_PATH  = /(^|\/)(package-lock\.json|pnpm-lock\.yaml|yarn\.lock)$|\.snap$|__snapshots__\//;
 const ALLOW_EXT  = /\.tsx?$/;
-const MAX_FILE_LINES = 500;
 const MIN_HUNK_LINES = 4;
-const MAX_HUNK_LINES = 22;
+// Batas berlaku pada POTONGAN, bukan pada berkasnya. Batas per-berkas dulu
+// membuang master-data.service.ts (606 baris) — justru perubahan terbesar
+// minggu itu — padahal yang dikutip cuma belasan baris. Panjang berkas tidak
+// mengatakan apa pun tentang keterbacaan potongannya.
+const MAX_HUNK_LINES = 60;
+// Baris konteks yang disisakan sebelum tambahan pertama saat hunk dipotong.
+const TRIM_CONTEXT = 3;
 
 const log = (...a) => process.stderr.write(a.join(' ') + '\n');
 
@@ -63,30 +68,44 @@ function hunksFromPatch(patch) {
     const head = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
     if (head) {
       if (cur) out.push(cur);
-      cur = { startLine: Number(head[1]), lines: [] };
+      cur = { startLine: Number(head[1]), lines: [], adds: [] };
       continue;
     }
     if (!cur) continue;
     if (line.startsWith('\\')) continue;
     if (line.startsWith('-')) continue;
-    if (line.startsWith('+') || line.startsWith(' ')) cur.lines.push(line.slice(1));
-    else if (line === '') cur.lines.push('');
+    if (line.startsWith('+') || line.startsWith(' ')) {
+      cur.lines.push(line.slice(1));
+      cur.adds.push(line.startsWith('+'));
+    } else if (line === '') {
+      cur.lines.push('');
+      cur.adds.push(false);
+    }
   }
   if (cur) out.push(cur);
   return out;
 }
 
 /** Berapa baris hunk ini yang benar-benar ditambahkan — dipakai untuk memeringkat. */
+/**
+ * Hunk yang lebih panjang dari `max` DIPOTONG, bukan dibuang: yang tersisa tetap
+ * kode asli apa adanya, dan membuangnya berarti kehilangan berkas yang justru
+ * paling banyak berubah.
+ *
+ * Jendelanya dipusatkan pada baris TAMBAHAN, bukan pada awal hunk — awal hunk
+ * sering cuma konteks import yang tidak menjelaskan pekerjaannya.
+ */
+function trimHunk(lines, adds, max = MAX_HUNK_LINES) {
+  if (lines.length <= max) return { lines, offset: 0 };
+  const first = adds.indexOf(true);
+  let start = Math.max(0, (first === -1 ? 0 : first) - TRIM_CONTEXT);
+  if (start + max > lines.length) start = Math.max(0, lines.length - max);
+  return { lines: lines.slice(start, start + max), offset: start };
+}
+
 function addedCount(patch, startLine) {
   const hunks = patch.split(/^(?=@@ )/m).find(h => h.includes(`+${startLine}`)) || '';
   return (hunks.match(/^\+(?!\+\+)/gm) || []).length;
-}
-
-function fileLineCount(filename, sha) {
-  const enc = `repos/${REPO}/contents/${filename.split('/').map(encodeURIComponent).join('/')}?ref=${sha}`;
-  const res = ghApi(enc);
-  if (!res.content) return Infinity;
-  return Buffer.from(res.content, 'base64').toString('utf8').split('\n').length;
 }
 
 function collectSnippets(shas) {
@@ -107,16 +126,13 @@ function collectSnippets(shas) {
         .sort((a, b) => addedCount(f.patch, b.startLine) - addedCount(f.patch, a.startLine));
       if (!candidates.length) continue;
 
-      const lines = fileLineCount(f.filename, sha);
-      if (lines > MAX_FILE_LINES) { log(`  lewati ${f.filename}: ${lines} baris (> ${MAX_FILE_LINES})`); continue; }
-
       const h = candidates[0];
-      // Dipotong, bukan dibuang: hunk panjang tetap berisi kode asli, dan
-      // memotongnya di batas baris tidak mengubah satu karakter pun sisanya.
-      const code = h.lines.slice(0, MAX_HUNK_LINES).join('\n').replace(/\s+$/, '');
+      const { lines: kept, offset } = trimHunk(h.lines, h.adds);
+      const code = kept.join('\n').replace(/\s+$/, '');
       seenPath.add(f.filename);
-      out.push({ repo: REPO, sha, path: f.filename, startLine: h.startLine, code });
-      log(`  ${f.filename} (baris ${h.startLine}, ${code.split('\n').length} baris)`);
+      out.push({ repo: REPO, sha, path: f.filename, startLine: h.startLine + offset, code });
+      log(`  ${f.filename} (baris ${h.startLine + offset}, ${code.split('\n').length} baris`
+          + (offset || h.lines.length > MAX_HUNK_LINES ? `, dipotong dari ${h.lines.length}` : '') + ')');
     }
   }
   return out;
@@ -143,6 +159,8 @@ function selfTest() {
   assert.deepStrictEqual(h[0].lines,
     ['import { sql } from "kysely"', 'const a = 2', 'const b = 3', 'export {}'],
     'baris hapus dibuang, konteks dan tambahan dipertahankan');
+  assert.deepStrictEqual(h[0].adds, [false, true, true, false],
+    'baris tambahan dilacak, dipakai untuk memusatkan pemotongan');
 
   assert.deepStrictEqual(hunksFromPatch(''), []);
   assert.deepStrictEqual(hunksFromPatch(null), []);
@@ -156,6 +174,32 @@ function selfTest() {
   assert.ok(!SKIP_PATH.test('apps/web/src/database/services/master-data.service.ts'));
   assert.ok(ALLOW_EXT.test('a.ts') && ALLOW_EXT.test('a.tsx'));
   assert.ok(!ALLOW_EXT.test('a.dbml') && !ALLOW_EXT.test('a.json'));
+
+  // trimHunk: pendek dibiarkan utuh, panjang dipotong DI SEKITAR tambahan.
+  const pendek = { lines: ['a', 'b'], adds: [false, true] };
+  assert.deepStrictEqual(trimHunk(pendek.lines, pendek.adds, 10),
+    { lines: ['a', 'b'], offset: 0 }, 'muat = tidak disentuh');
+
+  const panjang = Array.from({ length: 100 }, (_, i) => `baris${i}`);
+  const adds = panjang.map((_, i) => i >= 50 && i < 60);
+  const t = trimHunk(panjang, adds, 20);
+  assert.strictEqual(t.lines.length, 20);
+  assert.strictEqual(t.offset, 47, 'mulai 3 baris konteks sebelum tambahan pertama');
+  assert.strictEqual(t.lines[0], 'baris47');
+  assert.ok(t.lines.includes('baris50') && t.lines.includes('baris59'),
+    'seluruh blok tambahan ikut terbawa');
+
+  // Tambahan di ujung akhir: jendela digeser mundur, tidak melewati batas.
+  const akhir = panjang.map((_, i) => i >= 95);
+  const t2 = trimHunk(panjang, akhir, 20);
+  assert.strictEqual(t2.lines.length, 20);
+  assert.strictEqual(t2.offset, 80);
+  assert.strictEqual(t2.lines[19], 'baris99');
+
+  // Tanpa tambahan sama sekali (hunk konteks murni) tetap mengembalikan potongan sah.
+  const t3 = trimHunk(panjang, panjang.map(() => false), 20);
+  assert.strictEqual(t3.offset, 0);
+  assert.strictEqual(t3.lines.length, 20);
 
   assert.strictEqual(normalise('  const a = 1\n\n  const b = 2  '), 'const a = 1\nconst b = 2');
   assert.notStrictEqual(normalise('const a = 1'), normalise('const a = 2'));
@@ -177,4 +221,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { collectSnippets, hunksFromPatch, normalise, MAX_HUNK_LINES };
+module.exports = { collectSnippets, hunksFromPatch, trimHunk, normalise, MAX_HUNK_LINES };

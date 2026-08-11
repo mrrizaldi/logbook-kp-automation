@@ -1,0 +1,12 @@
+[Unit]
+Description=Laporan mingguan KP tiap Jumat 19:30 WIB
+
+[Timer]
+OnCalendar=Fri 19:30 Asia/Jakarta
+# Homeserver mati Jumat malam -> laporan dikejar begitu hidup lagi.
+Persistent=true
+RandomizedDelaySec=0
+Unit=logbook-laporan.service
+
+[Install]
+WantedBy=timers.target

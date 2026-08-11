@@ -2,7 +2,8 @@
 /**
  * generate-laporan.js — Laporan Mingguan KP sebagai PDF.
  *
- *   node generate-laporan.js --dry-run   # render PDF, TIDAK kirim ke Telegram
+ *   node generate-laporan.js --dry-run      # render PDF, TIDAK kirim apa pun
+ *   node generate-laporan.js --notify-only  # render PDF + kabar TEKS saja (dipakai timer)
  *
  * Commit: github-commits.js (semua branch, Senin 00:00 – Jumat 23:59 WIB).
  * LLM   : Sumopod lewat llm.js.
@@ -511,6 +512,20 @@ async function main() {
     process.stdout.write(pdfPath);
     if (process.argv.includes('--dry-run')) {
       process.stderr.write('\nDRY RUN — PDF dirender, tidak dikirim ke Telegram\n');
+      return;
+    }
+    // Mode timer mingguan: PDF TIDAK dikirim otomatis. Model pernah merujuk
+    // nomor migration yang salah dan menyebut berkas yang tidak tersentuh,
+    // jadi dokumen yang dinilai pembimbing harus dibaca manusia dulu.
+    // Yang dikirim cuma kabar bahwa berkasnya siap.
+    if (process.argv.includes('--notify-only')) {
+      currentStep = 'Notifikasi teks';
+      const { sendMessage } = require('./telegram');
+      await sendMessage(`\u{1F4DD} <b>Laporan minggu ke-${minggu} siap</b>\n`
+        + `Periode ${fmtDate(monday)} \u2013 ${fmtDate(friday)}\n\n`
+        + `<code>${pdfPath}</code>\n\n`
+        + `Belum dikirim ke mana pun. Baca dulu, baru kumpulkan.`);
+      process.stderr.write('\nNOTIFY ONLY — PDF dirender, hanya kabar teks yang dikirim\n');
       return;
     }
     currentStep = 'Send to Telegram';
