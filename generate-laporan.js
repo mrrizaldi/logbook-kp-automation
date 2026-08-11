@@ -24,6 +24,7 @@ const { chromium } = require('playwright-core');
 const cfg    = require('./config');
 const { askJson } = require('./llm');
 const { collect, assertConfigured } = require('./github-commits');
+const { collectSnippets, normalise } = require('./code-snippets');
 const { sendDocument, sendAlert } = require('./telegram');
 
 // ── Config ────────────────────────────────────────────────────────────────
@@ -101,10 +102,40 @@ function getWeekCommits() {
   assertConfigured();
   const { monday, friday } = getWeekBounds();
   return collect(ymd(monday), ymd(friday))
-    .map(c => ({ project: c.repo, message: c.message }));
+    .map(c => ({ project: c.repo, message: c.message, sha: c.sha }));
 }
 
 // ── Report generation via Sumopod ──────────────────────────────────────────────
+/**
+ * Model tetap bisa mengubah kode diam-diam walau diminta menyalin persis, jadi
+ * hasilnya dicocokkan dengan potongan asli, bukan dipercaya.
+ *
+ * Cuplikan yang captionnya bukan path sungguhan DIBUANG, tidak ditambal:
+ * lebih baik laporan kehilangan satu cuplikan daripada memuat kode karangan
+ * yang tampak diambil dari berkas nyata.
+ */
+function enforceSnippets(report, snippets) {
+  const byPath = new Map(snippets.map(s => [s.path, s]));
+  const notes = [];
+  for (const sec of report.sections || []) {
+    const c = sec.cuplikanKode;
+    if (!c) continue;
+    const orig = byPath.get((c.listingCaption || '').trim());
+    if (!orig) {
+      notes.push(`caption "${c.listingCaption}" bukan path yang diberikan — cuplikan dibuang`);
+      sec.cuplikanKode = null;
+      continue;
+    }
+    if (normalise(c.kode) !== normalise(orig.code)) {
+      notes.push(`kode ${orig.path} diubah model — ditimpa dengan aslinya`);
+      c.kode = orig.code;
+    }
+    // Provenance ikut tercetak: pembaca bisa membuka commit itu dan mencocokkan.
+    c.listingCaption = `${orig.path} @ ${orig.sha.slice(0, 7)}`;
+  }
+  return notes;
+}
+
 const SYSTEM_LAPORAN = 'Kamu menulis laporan mingguan Kerja Praktek mahasiswa Teknik '
   + 'Informatika dalam Bahasa Indonesia formal dan teknis. Balas HANYA satu objek '
   + 'JSON valid sesuai schema yang diberikan, tanpa teks lain.';
@@ -114,15 +145,19 @@ const SYSTEM_LAPORAN = 'Kamu menulis laporan mingguan Kerja Praktek mahasiswa Te
  * dipercaya. Menolak, bukan menambal: laporan setengah jadi lebih buruk
  * daripada laporan yang tidak terbit.
  */
-function validateReport(r) {
+function validateReport(r, snippetCount = 0) {
   const bad = [];
   const sec = Array.isArray(r.sections) ? r.sections : [];
   if (!r.ringkasan)                       bad.push('ringkasan kosong');
   if (!r.latarBelakang?.paragraf1 ||
       !r.latarBelakang?.paragraf2)        bad.push('latarBelakang kurang paragraf');
   if (sec.length !== 3)                   bad.push(`sections ${sec.length}, harus 3`);
-  if (!sec[0]?.cuplikanKode?.kode)        bad.push('section 1 tanpa cuplikanKode');
-  if (!sec[1]?.cuplikanKode?.kode)        bad.push('section 2 tanpa cuplikanKode');
+  // Cuplikan hanya diwajibkan kalau ada bahan aslinya. Tanpa bahan, laporan
+  // terbit tanpa cuplikan — TIDAK diisi karangan.
+  const withCode = sec.filter(x => x?.cuplikanKode?.kode).length;
+  if (snippetCount === 0 && withCode > 0) bad.push('ada cuplikanKode padahal tidak ada potongan asli');
+  if (snippetCount > 0 && withCode === 0) bad.push('tidak ada cuplikanKode padahal potongan asli tersedia');
+  if (withCode > 2)                       bad.push(`cuplikanKode ${withCode}, maksimal 2`);
   if (sec.some(x => !x?.judul || !x?.isi)) bad.push('ada section tanpa judul/isi');
   const tbl = r.tabelPerbandingan;
   if (!Array.isArray(tbl) || tbl.length !== 3)
@@ -135,10 +170,14 @@ function validateReport(r) {
   return r;
 }
 
-async function generateReport(commits, minggu, monday, friday) {
+async function generateReport(commits, snippets, minggu, monday, friday) {
   const commitList = commits.length > 0
     ? commits.map(c => `- [${c.project}] ${c.message}`).join('\n')
     : '(tidak ada commit tercatat minggu ini)';
+
+  const fileList = snippets.length
+    ? [...new Set(snippets.map(sn => sn.path))].map(f => `- ${f}`).join('\n')
+    : '(tidak ada berkas TypeScript yang terambil minggu ini)';
 
   const prompt = `Kamu adalah asisten yang membantu mahasiswa KP menulis laporan mingguan formal dan teknis dalam bahasa Indonesia.
 
@@ -151,6 +190,17 @@ ${PROJECT_KNOWLEDGE}
 
 ## Commit Git Minggu Ini (${commits.length} commits)
 ${commitList}
+
+## Berkas yang Diubah (HANYA ini yang boleh disebut sebagai diubah)
+${fileList}
+
+## Potongan Kode ASLI dari commit minggu ini
+
+${snippets.length === 0
+  ? '(tidak ada potongan yang layak minggu ini — SEMUA cuplikanKode harus null)'
+  : snippets.map((sn, i) =>
+      `### Potongan ${i + 1}\nlistingCaption: ${sn.path}\n\`\`\`typescript\n${sn.code}\n\`\`\``
+    ).join('\n\n')}
 
 ## INSTRUKSI — kembalikan HANYA JSON valid, tanpa teks lain, tanpa markdown fence
 
@@ -184,13 +234,15 @@ JSON schema yang WAJIB diikuti:
 
 ## ATURAN KERAS yang TIDAK BOLEH DILANGGAR:
 1. sections: buat TEPAT 3 section dengan tema yang berbeda berdasarkan kelompok commit
-2. cuplikanKode: WAJIB ada di section ke-1 DAN section ke-2. Section ke-3 boleh null
-3. Kode di cuplikanKode harus REALISTIS dan TypeScript, memakai pustaka dan pola yang DISEBUT di bagian Pengetahuan Proyek di atas. Jangan memakai pustaka yang tidak disebut di sana
+2. cuplikanKode: pilih MAKSIMAL 2 potongan dari daftar "Potongan Kode ASLI" di atas, yaitu yang paling mewakili pekerjaan minggu ini. Kalau daftar itu kosong, SEMUA cuplikanKode harus null dan laporan tetap ditulis tanpa cuplikan
+3. Field \`kode\` WAJIB berisi SALINAN PERSIS potongan yang kamu pilih — jangan mengubah satu karakter pun, jangan merapikan, jangan memendekkan, jangan menerjemahkan komentar. Kamu HANYA menulis \`judul\` dan \`penjelasan\`. DILARANG KERAS menulis kode yang tidak ada di daftar itu
+3b. \`listingCaption\` WAJIB disalin persis dari baris \`listingCaption:\` potongan yang kamu pilih. Jangan mengarang path, jangan mengubahnya
 4. tabelPerbandingan: TEPAT 3 baris
 5. hasilDampak: TEPAT 4 bullet, sebutkan nama modul spesifik yang ada di bagian Pengetahuan Proyek
 6. penutup: 2 paragraf dipisah dengan \\n\\n
 7. Bahasa Indonesia formal dan teknis — jangan menyebut hash commit atau nama branch
-8. Nama tabel, kolom, berkas, dan fungsi harus PERSIS seperti yang tertulis di bagian
+8. Di SELURUH prosa (ringkasan, latar belakang, section, hasilDampak, penutup) kamu HANYA boleh menyebut nama berkas yang ada di daftar "Berkas yang Diubah" di bawah. Menyebut berkas lain sebagai ikut diubah adalah klaim palsu
+9. Nama tabel, kolom, berkas, dan fungsi harus PERSIS seperti yang tertulis di bagian
    Pengetahuan Proyek. DILARANG menerjemahkannya ke Inggris dan dilarang mengarang nama baru.
    Kalau sebuah identifier tidak disebut di Pengetahuan Proyek, jangan sebutkan sama sekali.
    Nama tabel WAJIB diambil dari daftar di bagian "Nama Tabel" — di luar daftar itu tidak ada`;
@@ -201,9 +253,13 @@ JSON schema yang WAJIB diikuti:
       : prompt + '\n\nPERCOBAAN ULANG: jawaban sebelumnya melanggar schema ('
                + lastErr.message + '). Penuhi setiap ATURAN KERAS secara harfiah.';
     try {
-      return validateReport(await askJson({
+      const report = await askJson({
         system: SYSTEM_LAPORAN, user, model: MODEL_LAPORAN, maxTokens: MAX_TOKENS,
-      }));
+      });
+      for (const n of enforceSnippets(report, snippets)) {
+        process.stderr.write(`  cuplikan: ${n}\n`);
+      }
+      return validateReport(report, snippets.length);
     } catch (e) {
       lastErr = e;
       process.stderr.write(`  laporan percobaan ${attempt} ditolak: ${e.message}\n`);
@@ -434,9 +490,13 @@ async function main() {
     const commits = getWeekCommits();
     process.stderr.write(`Commits: ${commits.length}\n`);
 
+    currentStep = 'Ambil potongan kode asli';
+    const snippets = collectSnippets(commits.map(c => c.sha).filter(Boolean));
+    process.stderr.write(`Potongan kode asli: ${snippets.length}\n`);
+
     currentStep = 'Generate laporan (Sumopod)';
     process.stderr.write(`Memanggil ${MODEL_LAPORAN}...\n`);
-    const report   = await generateReport(commits, minggu, monday, friday);
+    const report   = await generateReport(commits, snippets, minggu, monday, friday);
     const hasMermaid = !!(report.arsitekturDiagram &&
       typeof report.arsitekturDiagram === 'string' &&
       report.arsitekturDiagram.trim().length > 15);
@@ -484,16 +544,40 @@ function selfTest() {
     hasilDampak: ['a', 'b', 'c', 'd'],
     penutup: 'satu\n\ndua',
   };
-  assert.strictEqual(validateReport(ok), ok);
+  assert.strictEqual(validateReport(ok, 2), ok);
 
   const drop = k => { const c = JSON.parse(JSON.stringify(ok)); k(c); return c; };
-  assert.throws(() => validateReport(drop(c => c.sections.pop())), /sections 2/);
-  assert.throws(() => validateReport(drop(c => { c.sections[1].cuplikanKode = null; })),
-                /section 2 tanpa cuplikanKode/);
-  assert.throws(() => validateReport(drop(c => c.tabelPerbandingan.pop())), /tabelPerbandingan 2/);
-  assert.throws(() => validateReport(drop(c => c.hasilDampak.pop())), /hasilDampak 3/);
-  assert.throws(() => validateReport(drop(c => { c.penutup = 'satu paragraf saja'; })),
+  assert.throws(() => validateReport(drop(c => c.sections.pop()), 2), /sections 2/);
+  assert.throws(() => validateReport(drop(c => c.tabelPerbandingan.pop()), 2), /tabelPerbandingan 2/);
+  assert.throws(() => validateReport(drop(c => c.hasilDampak.pop()), 2), /hasilDampak 3/);
+  assert.throws(() => validateReport(drop(c => { c.penutup = 'satu paragraf saja'; }), 2),
                 /penutup tanpa pemisah/);
+
+  // Tanpa bahan asli, laporan WAJIB terbit tanpa cuplikan — bukan diisi karangan.
+  assert.throws(() => validateReport(ok, 0), /padahal tidak ada potongan asli/);
+  const tanpaKode = drop(c => c.sections.forEach(x => { x.cuplikanKode = null; }));
+  assert.strictEqual(validateReport(tanpaKode, 0), tanpaKode);
+  assert.throws(() => validateReport(tanpaKode, 3), /tidak ada cuplikanKode padahal/);
+  const tigaKode = drop(c => { c.sections[2].cuplikanKode = { judul: 'k', kode: 'x', penjelasan: 'p' }; });
+  assert.throws(() => validateReport(tigaKode, 3), /maksimal 2/);
+
+  // enforceSnippets: kode diubah -> ditimpa; caption karangan -> cuplikan dibuang.
+  const asli = [{ path: 'src/a.ts', sha: 'abcdef1234', code: 'const a = 1\nconst b = 2' }];
+  const r1 = { sections: [{ cuplikanKode: { listingCaption: 'src/a.ts', kode: 'const a = 999' } }] };
+  const n1 = enforceSnippets(r1, asli);
+  assert.strictEqual(r1.sections[0].cuplikanKode.kode, asli[0].code, 'kode ditimpa dengan aslinya');
+  assert.strictEqual(r1.sections[0].cuplikanKode.listingCaption, 'src/a.ts @ abcdef1');
+  assert.ok(n1.some(x => /diubah model/.test(x)));
+
+  const r2 = { sections: [{ cuplikanKode: { listingCaption: 'src/payment.service.ts', kode: 'x' } }] };
+  const n2 = enforceSnippets(r2, asli);
+  assert.strictEqual(r2.sections[0].cuplikanKode, null, 'caption karangan -> cuplikan dibuang');
+  assert.ok(n2.some(x => /bukan path yang diberikan/.test(x)));
+
+  // Indentasi berbeda bukan alasan menimpa; isi berbeda iya.
+  const r3 = { sections: [{ cuplikanKode: { listingCaption: 'src/a.ts', kode: '  const a = 1\n\n  const b = 2' } }] };
+  const n3 = enforceSnippets(r3, asli);
+  assert.ok(!n3.some(x => /diubah model/.test(x)), 'whitespace saja tidak dianggap diubah');
   console.log('self-test OK');
 }
 

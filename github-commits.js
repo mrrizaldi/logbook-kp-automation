@@ -83,7 +83,7 @@ function collect(day, endDay = day) {
         const key = dedupKey(subject);
         if (seen.has(key)) continue;
         seen.add(key);
-        out.push({ repo, branch, message: subject, date: c.commit.author.date });
+        out.push({ repo, branch, sha: c.sha, message: subject, date: c.commit.author.date });
       }
     }
   }

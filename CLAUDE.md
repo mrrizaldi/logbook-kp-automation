@@ -263,6 +263,40 @@ memeriksa: `sections.length === 3`, cuplikan kode ada di section 1 **dan** 2,
 paragraf. Gagal → satu kali retry dengan pesan pelanggarannya → masih gagal → `sendAlert`
 Telegram dan **berhenti**. Laporan setengah jadi lebih buruk daripada laporan yang tidak terbit.
 
+### Cuplikan kode: diambil, tidak dikarang
+
+Prompt lama menyuruh model "buat kode TypeScript yang REALISTIS", lalu `listingCaption`
+menuliskan path berkas asli. Hasilnya kode karangan yang **tampak** diambil dari berkas nyata.
+Draf 10 Agustus membuktikannya: Listing 2 mengklaim dari `payment.service.ts` — berkas yang
+**tidak ada di repo** — dan prosanya menyebut `sales.service.ts` serta `audit-log.service.ts`
+ikut diperbarui padahal keduanya tidak tersentuh commit minggu itu. Di dokumen yang dinilai
+pembimbing, itu misrepresentasi, bukan sekadar tidak akurat.
+
+`code-snippets.js` menyediakan bahan aslinya:
+
+- Kode diambil dari **patch commit**, bukan isi berkas utuh — patch sudah memuat baris hasil
+  perubahan berikut konteksnya. Baris `-` dibuang, `+` dan konteks dipertahankan.
+- Saringan: hanya `.ts`/`.tsx`, buang lockfile dan snapshot, buang berkas > 500 baris,
+  hunk 4–22 baris, satu potongan per berkas.
+- Prompt mengirim potongan itu sebagai BAHAN dengan perintah menyalin persis; model hanya
+  menulis judul dan penjelasan.
+- **`enforceSnippets()` tidak percaya pada perintah itu.** Kode hasil model dicocokkan dengan
+  aslinya (normalisasi whitespace saja). Beda → ditimpa dengan yang asli. `listingCaption`
+  bukan path yang diberikan → **cuplikan dibuang**, tidak ditambal. Caption final memuat
+  `path @ sha` supaya pembaca bisa membuka commitnya dan mencocokkan.
+- Daftar berkas yang diubah ikut dikirim ke prompt sebagai pagar prosa: model dilarang
+  menyebut berkas di luar daftar itu sebagai ikut diubah.
+- **Tidak ada bahan → semua `cuplikanKode` null dan laporan terbit tanpa cuplikan.**
+  Validator menolak cuplikan yang muncul tanpa bahan asli. Jangan pernah menambal dengan
+  karangan atau placeholder.
+
+Terukur pada minggu 2: 8 potongan terambil, model memilih 2, **41/41 baris identik** dengan
+sumbernya, dan 6/6 berkas yang disebut prosa benar-benar ada di commit.
+
+**Batas yang diketahui:** saringan > 500 baris membuang `master-data.service.ts` (606 baris)
+— padahal itu justru perubahan terbesar minggu itu (+209/−4). Batas itu berlaku pada berkas,
+bukan pada potongannya. Kalau laporan terasa kehilangan inti pekerjaan, ini penyebabnya.
+
 **Isi laporan ditentukan `project-knowledge.md`, bukan kode.** File itu di-inject bulat-bulat
 ke prompt dan **gitignored** (memuat info perusahaan). Sudah ditulis ulang untuk
 **Aigra — Mini POS & ERP budidaya jamur** (repo `aigra-id/mep`); konteks CCR/GCBC Zero One
@@ -327,6 +361,7 @@ MINGGU_OVERRIDE=3 node submit-logbook.js "teks"   # isi minggu terlewat
 
 node github-commits.js 2026-08-10                 # JSON commit hari itu
 node github-commits.js 2026-08-10 2026-08-14      # rentang Senin-Jumat
+node code-snippets.js <sha> [<sha>...]            # potongan kode asli, JSON
 
 set -a; . /etc/sumopod.env; set +a
 node generate-kegiatan.js 2026-08-10        # teks kegiatan dari commit
@@ -336,7 +371,8 @@ MINGGU_OVERRIDE=3 node generate-laporan.js  # minggu tertentu
 
 # semua self-test (npm rusak, panggil node langsung)
 node submit-logbook.js --self-test && node github-commits.js --self-test \
-  && node generate-kegiatan.js --self-test && node generate-laporan.js --self-test
+  && node generate-kegiatan.js --self-test && node code-snippets.js --self-test \
+  && node generate-laporan.js --self-test
 ```
 
 Exit code `submit-logbook.js`: **0** sukses · **1** error · **2** entri hari ini sudah ada ·
@@ -351,7 +387,8 @@ ke manusia; tidak ada template karangan).
 |---|---|
 | `submit-logbook.js` | klien HTTP logbook, tanpa browser |
 | `sanitize.js` | dua lapis: tolak kata terlarang, petakan karakter tak aman |
-| `github-commits.js` | commit via `gh api`, semua branch, satu hari atau rentang |
+| `github-commits.js` | commit via `gh api`, semua branch, satu hari atau rentang, bawa `sha` |
+| `code-snippets.js` | potongan kode ASLI dari patch commit — bahan cuplikan laporan |
 | `generate-kegiatan.js` | commit → teks kegiatan lewat `llm.js` |
 | `llm.js` | helper Sumopod, dipakai bersama |
 | `telegram.js` | `sendMessage(text, token)`, `sendDocument`, `sendAlert`, `api` |
